@@ -1,0 +1,6 @@
+services:
+  check:
+    profiles: [check]
+    build:
+      context: .
+      target: check

@@ -1,0 +1,349 @@
+import random
+from typing import Any
+
+import pytest
+from starlette.testclient import TestClient
+
+from tests.conftest import FakeIps, FakeVms
+from vm_herd_vm.api import Context
+from vm_herd_vm.app import create_app
+from vm_herd_vm.commands import CommandError
+
+CREATE = {
+    "name": "build",
+    "template": "Ubuntu-CLI",
+    "os_type": "Debian_64",
+    "cpus": 4,
+    "memory": 6144,
+    "disks": 6,
+    "disk_size": 16,
+    "bridge_adapter": "enp3s0",
+    "efi": True,
+}
+
+
+def client(vms: FakeVms, ips: FakeIps) -> TestClient:
+    return TestClient(create_app(Context(vms, ips)))
+
+
+def call(test_client: TestClient, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    body: dict[str, Any] = {"jsonrpc": "2.0", "method": method, "id": 1}
+    if params is not None:
+        body["params"] = params
+    response: dict[str, Any] = test_client.post("/api", json=body).json()
+    return response
+
+
+def error(response: dict[str, Any]) -> tuple[int, str]:
+    return response["error"]["code"], response["error"]["message"]
+
+
+def vms_with_build() -> FakeVms:
+    vms = FakeVms()
+    vms.templates = [
+        {"name": "TrueNAS-25.10", "template": {"cpus": 4}},
+        {"name": "Ubuntu-CLI", "template": {"cpus": 2}},
+    ]
+    vms.vms = [{"name": "build", "state": "running", "mac": "08:00:27:a1:b2:c3"}]
+    return vms
+
+
+def test_unknown_method() -> None:
+    response = call(client(FakeVms(), FakeIps()), "nope")
+
+    assert error(response)[0] == -32601
+
+
+def test_body_that_is_not_json() -> None:
+    response = client(FakeVms(), FakeIps()).post("/api", content="hello").json()
+
+    assert error(response)[0] == -32700
+
+
+def test_notification_gets_no_body() -> None:
+    response = client(FakeVms(), FakeIps()).post("/api", json={"jsonrpc": "2.0", "method": "list_vms"})
+
+    assert response.status_code == 204
+
+
+def test_list_templates() -> None:
+    response = call(client(vms_with_build(), FakeIps()), "list_templates")
+
+    assert response == {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": [{"name": "TrueNAS-25.10", "template": {"cpus": 4}}, {"name": "Ubuntu-CLI", "template": {"cpus": 2}}],
+    }
+
+
+def test_list_vms() -> None:
+    vms = vms_with_build()
+    vms.vms.append({"name": "web", "state": "poweroff", "mac": None})
+
+    response = call(client(vms, FakeIps()), "list_vms")
+
+    assert response["result"] == [
+        {"name": "build", "state": "running", "mac": "08:00:27:a1:b2:c3"},
+        {"name": "web", "state": "poweroff", "mac": None},
+    ]
+
+
+def test_wrong_param_type_names_the_param() -> None:
+    response = call(client(vms_with_build(), FakeIps()), "start_vm", {"name": 5})
+
+    code, message = error(response)
+    assert code == -32602
+    assert "name" in message
+
+
+def test_start_vm_of_an_unknown_machine() -> None:
+    response = call(client(vms_with_build(), FakeIps()), "start_vm", {"name": "nope"})
+
+    code, message = error(response)
+    assert code == -32602
+    assert "nope" in message
+
+
+def test_start_vm_calls_the_provider() -> None:
+    vms = vms_with_build()
+
+    response = call(client(vms, FakeIps()), "start_vm", {"name": "build"})
+
+    assert response == {"jsonrpc": "2.0", "id": 1, "result": None}
+    assert vms.calls == [("start_vm", "build")]
+
+
+def test_provider_failure_becomes_a_server_error() -> None:
+    vms = vms_with_build()
+    vms.error = CommandError(
+        ["VBoxManage", "startvm", "build"], 1, "", "VBoxManage: error: The machine is already locked"
+    )
+
+    response = call(client(vms, FakeIps()), "start_vm", {"name": "build"})
+
+    code, message = error(response)
+    assert code == -32000
+    assert "VBoxManage startvm build" in message
+    assert "already locked" in message
+
+
+def test_stop_vm_calls_the_provider() -> None:
+    vms = vms_with_build()
+
+    response = call(client(vms, FakeIps()), "stop_vm", {"name": "build"})
+
+    assert response["result"] is None
+    assert vms.calls == [("stop_vm", "build")]
+
+
+def test_destroy_vm_removes_the_machine() -> None:
+    vms = vms_with_build()
+    test_client = client(vms, FakeIps())
+
+    response = call(test_client, "destroy_vm", {"name": "build"})
+
+    assert response["result"] is None
+    assert call(test_client, "list_vms")["result"] == []
+
+
+def test_destroy_vm_removes_a_leftover_directory() -> None:
+    vms = FakeVms()
+    vms.directories.add("build")
+
+    response = call(client(vms, FakeIps()), "destroy_vm", {"name": "build"})
+
+    assert response["result"] is None
+    assert vms.directories == set()
+
+
+def test_destroy_vm_with_nothing_to_destroy() -> None:
+    response = call(client(FakeVms(), FakeIps()), "destroy_vm", {"name": "nope"})
+
+    code, message = error(response)
+    assert code == -32602
+    assert "nope" in message
+
+
+def test_destroy_vm_failure_becomes_a_server_error() -> None:
+    vms = vms_with_build()
+    vms.error = RuntimeError("Refusing to remove the templates directory /vms/Templates")
+
+    response = call(client(vms, FakeIps()), "destroy_vm", {"name": "Templates"})
+
+    assert error(response) == (-32000, "Refusing to remove the templates directory /vms/Templates")
+
+
+def test_vm_ip_returns_the_lease() -> None:
+    ips = FakeIps()
+    ips.by_mac = {"08:00:27:a1:b2:c3": "192.168.0.42"}
+
+    response = call(client(vms_with_build(), ips), "vm_ip", {"name": "build"})
+
+    assert response["result"] == "192.168.0.42"
+
+
+def test_vm_ip_without_a_lease_is_null() -> None:
+    response = call(client(vms_with_build(), FakeIps()), "vm_ip", {"name": "build"})
+
+    assert response == {"jsonrpc": "2.0", "id": 1, "result": None}
+
+
+def test_vm_ip_reads_the_leases_on_each_call() -> None:
+    ips = FakeIps()
+    test_client = client(vms_with_build(), ips)
+    assert call(test_client, "vm_ip", {"name": "build"})["result"] is None
+
+    ips.by_mac["08:00:27:a1:b2:c3"] = "192.168.0.42"
+
+    assert call(test_client, "vm_ip", {"name": "build"})["result"] == "192.168.0.42"
+
+
+def test_vm_ip_of_a_machine_without_mac_is_null() -> None:
+    vms = FakeVms()
+    vms.vms = [{"name": "web", "state": "poweroff", "mac": None}]
+    ips = FakeIps()
+    ips.error = RuntimeError("must not be read")
+
+    response = call(client(vms, ips), "vm_ip", {"name": "web"})
+
+    assert response["result"] is None
+
+
+def test_vm_ip_of_an_unknown_machine() -> None:
+    response = call(client(vms_with_build(), FakeIps()), "vm_ip", {"name": "nope"})
+
+    code, message = error(response)
+    assert code == -32602
+    assert "nope" in message
+
+
+def test_vm_ip_lease_read_failure() -> None:
+    ips = FakeIps()
+    ips.error = CommandError(["ssh", "themylogin@192.168.0.1"], 255, "", "ssh: connect to host: Connection refused")
+
+    response = call(client(vms_with_build(), ips), "vm_ip", {"name": "build"})
+
+    code, message = error(response)
+    assert code == -32000
+    assert "Connection refused" in message
+
+
+def test_create_vm_creates_and_returns_the_machine() -> None:
+    vms = vms_with_build()
+    test_client = client(vms, FakeIps())
+
+    response = call(test_client, "create_vm", {**CREATE, "name": "web"})
+
+    item = response["result"]
+    assert item["name"] == "web"
+    assert item["state"] == "poweroff"
+    assert item["mac"].startswith("08:00:27:")
+    assert vms.calls == [
+        (
+            "create_vm",
+            "web",
+            "Ubuntu-CLI",
+            {
+                "os_type": "Debian_64",
+                "cpus": 4,
+                "memory": 6144,
+                "disks": 6,
+                "disk_size": 16,
+                "bridge_adapter": "enp3s0",
+                "efi": True,
+                "name": "web",
+                "template": "Ubuntu-CLI",
+            },
+            item["mac"],
+        )
+    ]
+    assert item in call(test_client, "list_vms")["result"]
+
+
+def test_create_vm_picks_a_free_mac(monkeypatch: pytest.MonkeyPatch) -> None:
+    draws = iter([0, 0, 1, 0, 0, 2, 0, 0, 3])
+    monkeypatch.setattr(random, "randrange", lambda stop: next(draws))
+    vms = FakeVms()
+    vms.templates = [{"name": "Ubuntu-CLI", "template": {"cpus": 2}}]
+    vms.vms = [{"name": "web", "state": "poweroff", "mac": "08:00:27:00:00:02"}]
+    ips = FakeIps()
+    ips.by_mac = {"08:00:27:00:00:01": "192.168.0.41"}
+
+    response = call(client(vms, ips), "create_vm", CREATE)
+
+    assert response["result"]["mac"] == "08:00:27:00:00:03"
+
+
+def test_create_vm_without_a_param() -> None:
+    params = {key: value for key, value in CREATE.items() if key != "bridge_adapter"}
+
+    response = call(client(vms_with_build(), FakeIps()), "create_vm", params)
+
+    code, message = error(response)
+    assert code == -32602
+    assert "bridge_adapter" in message
+
+
+def test_create_vm_with_a_wrong_type() -> None:
+    response = call(client(vms_with_build(), FakeIps()), "create_vm", {**CREATE, "cpus": "four"})
+
+    code, message = error(response)
+    assert code == -32602
+    assert "cpus" in message
+
+
+@pytest.mark.parametrize("name", ["a/b", "", ".", "..", "a\0b"])
+def test_create_vm_with_a_bad_name(name: str) -> None:
+    vms = FakeVms()
+    vms.templates = [{"name": "Ubuntu-CLI", "template": {"cpus": 2}}]
+
+    response = call(client(vms, FakeIps()), "create_vm", {**CREATE, "name": name})
+
+    assert error(response)[0] == -32602
+    assert vms.calls == []
+
+
+def test_create_vm_with_a_duplicate_name() -> None:
+    vms = vms_with_build()
+
+    response = call(client(vms, FakeIps()), "create_vm", CREATE)
+
+    code, message = error(response)
+    assert code == -32602
+    assert "build" in message
+    assert vms.calls == []
+
+
+def test_create_vm_with_an_unknown_template() -> None:
+    vms = vms_with_build()
+
+    response = call(client(vms, FakeIps()), "create_vm", {**CREATE, "name": "web", "template": "Nope"})
+
+    code, message = error(response)
+    assert code == -32602
+    assert "Nope" in message
+    assert vms.calls == []
+
+
+def test_create_vm_provider_failure_keeps_the_machine() -> None:
+    vms = vms_with_build()
+    vms.error = RuntimeError("copy of disk1.vdi failed")
+    test_client = client(vms, FakeIps())
+
+    response = call(test_client, "create_vm", {**CREATE, "name": "web"})
+
+    assert error(response) == (-32000, "copy of disk1.vdi failed")
+    assert [vm["name"] for vm in call(test_client, "list_vms")["result"]] == ["build", "web"]
+
+
+def test_create_vm_when_the_leases_cannot_be_read() -> None:
+    vms = vms_with_build()
+    ips = FakeIps()
+    ips.error = CommandError(["ssh", "themylogin@192.168.0.1"], 255, "", "Connection refused")
+
+    response = call(client(vms, ips), "create_vm", {**CREATE, "name": "web"})
+
+    code, message = error(response)
+    assert code == -32000
+    assert "Connection refused" in message
+    assert vms.calls == []

@@ -1,0 +1,150 @@
+import asyncio
+from pathlib import Path
+import re
+import shutil
+
+import yaml
+
+from vm_herd_vm.commands import CommandError, Run
+from vm_herd_vm.config import UniqueKeyLoader
+from vm_herd_vm.vms import TemplateJson, VmJson, VmSettings
+
+
+def format_mac(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    mac = raw.lower()
+    return ":".join(mac[index : index + 2] for index in range(0, 12, 2))
+
+
+class VirtualBox:
+    def __init__(self, directory: Path, templates: Path, run: Run) -> None:
+        self.directory = directory
+        self.templates = templates
+        self.run = run
+
+    async def vboxmanage(self, *args: str) -> str:
+        return await self.run(["VBoxManage", *args])
+
+    async def list_templates(self) -> list[TemplateJson]:
+        templates: list[TemplateJson] = []
+        for path in sorted(self.templates.glob("*/template.yaml")):
+            try:
+                template = yaml.load(await asyncio.to_thread(path.read_text), UniqueKeyLoader)
+            except yaml.YAMLError as error:
+                raise RuntimeError(f"{path} is not valid YAML: {error}") from error
+            templates.append({"name": path.parent.name, "template": template})
+        return templates
+
+    async def names(self) -> list[str]:
+        names: list[str] = re.findall(r'^"(.*)"', await self.vboxmanage("list", "vms"), re.MULTILINE)
+        return names
+
+    async def vm(self, name: str) -> VmJson:
+        text = await self.vboxmanage("showvminfo", name, "--machinereadable")
+        info: dict[str, str] = dict(re.findall(r'^(\w+)="(.*)"$', text, re.MULTILINE))
+        if "VMState" not in info:
+            raise RuntimeError(f"VirtualBox reports no state for the machine {name!r}")
+        return {"name": name, "state": info["VMState"], "mac": format_mac(info.get("macaddress1"))}
+
+    async def list_vms(self) -> list[VmJson]:
+        vms = [await self.vm(name) for name in await self.names()]
+        return sorted(vms, key=lambda vm: vm["name"])
+
+    async def stopped(self, name: str) -> bool:
+        return (await self.vm(name))["state"] in {"poweroff", "aborted", "saved"}
+
+    async def create_vm(self, name: str, template: str, settings: VmSettings, mac: str) -> None:
+        vm_dir = self.directory / name
+        if vm_dir.exists():
+            raise RuntimeError(f"Directory {vm_dir} exists")
+        firmware = "bios"
+        if settings.efi:
+            firmware = "efi64"
+        await self.vboxmanage(
+            "createvm", "--name", name, "--ostype", settings.os_type, "--register", "--basefolder", str(self.directory)
+        )
+        await self.vboxmanage(
+            "modifyvm", name,
+            "--cpus", str(settings.cpus),
+            "--memory", str(settings.memory),
+            "--nic1", "bridged",
+            "--bridgeadapter1", settings.bridge_adapter,
+            "--macaddress1", mac.replace(":", ""),
+            "--cableconnected1", "on",
+            "--boot1", "dvd",
+            "--boot2", "disk",
+            "--boot3", "none",
+            "--boot4", "none",
+            "--audio-enabled", "off",
+            "--firmware", firmware,
+        )  # fmt: skip
+        await self.vboxmanage(
+            "storagectl", name,
+            "--name", "SATA",
+            "--add", "sata",
+            "--controller", "IntelAhci",
+            "--portcount", str(settings.disks + 1),
+            "--bootable", "on",
+        )  # fmt: skip
+        for index in range(1, settings.disks + 1):
+            vdi = vm_dir / f"disk{index}.vdi"
+            await self.vboxmanage(
+                "createmedium", "disk", "--filename", str(vdi), "--size", str(settings.disk_size * 1024)
+            )
+            source = self.templates / template / f"disk{index}.vdi"
+            if source.is_file():
+                # createmedium registered the blank disk under its own UUID. Drop that registration
+                # before the copy, then stamp a fresh UUID so two machines from one template do not
+                # collide on the UUID stored inside the template disk.
+                await self.vboxmanage("closemedium", "disk", str(vdi))
+                await asyncio.to_thread(shutil.copyfile, source, vdi)
+                await self.vboxmanage("internalcommands", "sethduuid", str(vdi))
+            await self.vboxmanage(
+                "storageattach", name,
+                "--storagectl", "SATA",
+                "--port", str(index),
+                "--device", "0",
+                "--type", "hdd",
+                "--medium", str(vdi),
+            )  # fmt: skip
+
+    async def start_vm(self, name: str) -> None:
+        if await self.stopped(name):
+            await self.vboxmanage("startvm", name, "--type", "gui")
+
+    async def stop_vm(self, name: str) -> None:
+        if not await self.stopped(name):
+            await self.vboxmanage("controlvm", name, "poweroff")
+
+    async def destroy_vm(self, name: str) -> bool:
+        registered = name in await self.names()
+        if registered:
+            await self.stop_vm(name)
+            await self.unregister(name)
+        target = self.removable_dir(name)
+        if target.is_dir():
+            await asyncio.to_thread(shutil.rmtree, target)
+            return True
+        return registered
+
+    async def unregister(self, name: str) -> None:
+        # poweroff returns before VirtualBox releases the machine lock, so an unregister right
+        # after it fails with VBOX_E_INVALID_OBJECT_STATE. Wait the lock out: 15 attempts, 1 s apart.
+        for _ in range(14):
+            try:
+                await self.vboxmanage("unregistervm", name, "--delete")
+                return
+            except CommandError as error:
+                if "is locked" not in str(error) and "VBOX_E_INVALID_OBJECT_STATE" not in str(error):
+                    raise
+            await asyncio.sleep(1)
+        await self.vboxmanage("unregistervm", name, "--delete")
+
+    def removable_dir(self, name: str) -> Path:
+        target = (self.directory / name).resolve()
+        if target == self.templates.resolve():
+            raise RuntimeError(f"Refusing to remove the templates directory {target}")
+        if target.parent != self.directory.resolve():
+            raise RuntimeError(f"Refusing to remove {target} outside {self.directory}")
+        return target

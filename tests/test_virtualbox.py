@@ -1,0 +1,328 @@
+import asyncio
+from pathlib import Path
+
+import pytest
+
+from tests.conftest import Answer, FakeRun
+from vm_herd_vm.commands import CommandError
+from vm_herd_vm.virtualbox import VirtualBox
+from vm_herd_vm.vms import VmSettings
+
+SETTINGS = VmSettings(
+    os_type="Debian_64", cpus=4, memory=6144, disks=3, disk_size=16, bridge_adapter="enp3s0", efi=True
+)
+BUILD_RUNNING = 'name="build"\nVMState="running"\nmacaddress1="080027A1B2C3"\n'
+
+
+def box(tmp_path: Path, answers: dict[str, Answer]) -> tuple[VirtualBox, FakeRun]:
+    directory = tmp_path / "vms"
+    templates = directory / "Templates"
+    templates.mkdir(parents=True)
+    run = FakeRun(answers)
+    return VirtualBox(directory, templates, run), run
+
+
+def mkdir(path: Path) -> Answer:
+    def answer(command: list[str]) -> str:
+        path.mkdir()
+        return ""
+
+    return answer
+
+
+def locked() -> CommandError:
+    return CommandError(["VBoxManage"], 1, "", "VBoxManage: error: VBOX_E_INVALID_OBJECT_STATE (0x80bb0007)")
+
+
+def with_state(state: str) -> str:
+    return f'VMState="{state}"\nmacaddress1="080027000001"\n'
+
+
+def expected_create(directory: Path, mac: str, firmware: str, disks: list[list[str]]) -> list[list[str]]:
+    return [
+        f"VBoxManage createvm --name build --ostype Debian_64 --register --basefolder {directory}".split(),
+        (
+            "VBoxManage modifyvm build --cpus 4 --memory 6144 --nic1 bridged --bridgeadapter1 enp3s0"
+            f" --macaddress1 {mac} --cableconnected1 on --boot1 dvd --boot2 disk --boot3 none --boot4 none"
+            f" --audio-enabled off --firmware {firmware}"
+        ).split(),
+        "VBoxManage storagectl build --name SATA --add sata --controller IntelAhci --portcount 4 --bootable on".split(),
+        *disks,
+    ]
+
+
+def blank_disk(directory: Path, index: int) -> list[list[str]]:
+    vdi = directory / "build" / f"disk{index}.vdi"
+    return [
+        f"VBoxManage createmedium disk --filename {vdi} --size 16384".split(),
+        f"VBoxManage storageattach build --storagectl SATA --port {index} --device 0 --type hdd --medium {vdi}".split(),
+    ]
+
+
+def template(virtualbox: VirtualBox, name: str, text: str) -> None:
+    (virtualbox.templates / name).mkdir()
+    (virtualbox.templates / name / "template.yaml").write_text(text)
+
+
+@pytest.mark.anyio
+async def test_list_templates_returns_the_parsed_template_files_sorted_by_name(tmp_path: Path) -> None:
+    virtualbox, _ = box(tmp_path, {})
+    template(virtualbox, "Ubuntu-CLI", "cpus: 2\n")
+    template(virtualbox, "TrueNAS-25.10", "cpus: 4\ndisks: 6\n")
+    (virtualbox.templates / "Blank").mkdir()
+    (virtualbox.templates / "README").write_text("")
+
+    assert await virtualbox.list_templates() == [
+        {"name": "TrueNAS-25.10", "template": {"cpus": 4, "disks": 6}},
+        {"name": "Ubuntu-CLI", "template": {"cpus": 2}},
+    ]
+
+
+@pytest.mark.anyio
+async def test_list_templates_fails_on_a_broken_template_file(tmp_path: Path) -> None:
+    virtualbox, _ = box(tmp_path, {})
+    template(virtualbox, "TrueNAS-25.10", "cpus: [\n")
+
+    with pytest.raises(RuntimeError, match="TrueNAS-25.10/template.yaml is not valid YAML"):
+        await virtualbox.list_templates()
+
+
+@pytest.mark.anyio
+async def test_list_templates_of_a_missing_directory_is_empty(tmp_path: Path) -> None:
+    virtualbox, _ = box(tmp_path, {})
+    virtualbox.templates.rmdir()
+
+    assert await virtualbox.list_templates() == []
+
+
+@pytest.mark.anyio
+async def test_list_vms_reads_state_and_mac_of_each_machine_sorted_by_name(tmp_path: Path) -> None:
+    virtualbox, run = box(
+        tmp_path,
+        {
+            "VBoxManage list vms": '"web" {u1}\n"build" {u2}\n',
+            "VBoxManage showvminfo web": with_state("poweroff"),
+            "VBoxManage showvminfo build": BUILD_RUNNING,
+        },
+    )
+
+    assert await virtualbox.list_vms() == [
+        {"name": "build", "state": "running", "mac": "08:00:27:a1:b2:c3"},
+        {"name": "web", "state": "poweroff", "mac": "08:00:27:00:00:01"},
+    ]
+    assert run.commands == [
+        ["VBoxManage", "list", "vms"],
+        ["VBoxManage", "showvminfo", "web", "--machinereadable"],
+        ["VBoxManage", "showvminfo", "build", "--machinereadable"],
+    ]
+
+
+@pytest.mark.anyio
+async def test_machine_without_macaddress1_has_no_mac(tmp_path: Path) -> None:
+    virtualbox, _ = box(
+        tmp_path, {"VBoxManage list vms": '"build" {u}\n', "VBoxManage showvminfo": 'VMState="poweroff"\n'}
+    )
+
+    assert await virtualbox.list_vms() == [{"name": "build", "state": "poweroff", "mac": None}]
+
+
+@pytest.mark.anyio
+async def test_machine_without_state_fails(tmp_path: Path) -> None:
+    virtualbox, _ = box(tmp_path, {"VBoxManage list vms": '"build" {u}\n', "VBoxManage showvminfo": 'name="build"\n'})
+
+    with pytest.raises(RuntimeError, match="no state for the machine 'build'"):
+        await virtualbox.list_vms()
+
+
+@pytest.mark.anyio
+async def test_create_vm_runs_the_efi_sequence_with_blank_disks(tmp_path: Path) -> None:
+    virtualbox, run = box(tmp_path, {})
+    run.answers["VBoxManage createvm"] = mkdir(virtualbox.directory / "build")
+    (virtualbox.templates / "Blank").mkdir()
+
+    await virtualbox.create_vm("build", "Blank", SETTINGS, "08:00:27:a1:b2:c3")
+
+    disks = [command for index in (1, 2, 3) for command in blank_disk(virtualbox.directory, index)]
+    assert run.commands == expected_create(virtualbox.directory, "080027a1b2c3", "efi64", disks)
+
+
+@pytest.mark.anyio
+async def test_create_vm_with_efi_off_uses_bios_firmware(tmp_path: Path) -> None:
+    virtualbox, run = box(tmp_path, {})
+    run.answers["VBoxManage createvm"] = mkdir(virtualbox.directory / "build")
+    (virtualbox.templates / "Blank").mkdir()
+
+    await virtualbox.create_vm("build", "Blank", SETTINGS.model_copy(update={"efi": False}), "08:00:27:a1:b2:c3")
+
+    assert run.commands[1][-2:] == ["--firmware", "bios"]
+
+
+@pytest.mark.anyio
+async def test_create_vm_copies_the_template_disk_with_a_new_uuid(tmp_path: Path) -> None:
+    virtualbox, run = box(tmp_path, {})
+    run.answers["VBoxManage createvm"] = mkdir(virtualbox.directory / "build")
+    template = virtualbox.templates / "Ubuntu-CLI"
+    template.mkdir()
+    (template / "disk1.vdi").write_bytes(b"template disk")
+
+    await virtualbox.create_vm("build", "Ubuntu-CLI", SETTINGS.model_copy(update={"disks": 2}), "08:00:27:a1:b2:c3")
+
+    vdi1 = virtualbox.directory / "build" / "disk1.vdi"
+    disk1 = [
+        f"VBoxManage createmedium disk --filename {vdi1} --size 16384".split(),
+        f"VBoxManage closemedium disk {vdi1}".split(),
+        f"VBoxManage internalcommands sethduuid {vdi1}".split(),
+        f"VBoxManage storageattach build --storagectl SATA --port 1 --device 0 --type hdd --medium {vdi1}".split(),
+    ]
+    assert run.commands[3:] == disk1 + blank_disk(virtualbox.directory, 2)
+    assert run.commands[2][-4:-2] == ["--portcount", "3"]
+    assert (virtualbox.directory / "build" / "disk1.vdi").read_bytes() == b"template disk"
+    assert not (virtualbox.directory / "build" / "disk2.vdi").exists()
+
+
+@pytest.mark.anyio
+async def test_create_vm_refuses_an_existing_directory(tmp_path: Path) -> None:
+    virtualbox, run = box(tmp_path, {})
+    (virtualbox.directory / "build").mkdir()
+
+    with pytest.raises(RuntimeError, match=f"Directory {virtualbox.directory}/build exists"):
+        await virtualbox.create_vm("build", "Blank", SETTINGS, "08:00:27:a1:b2:c3")
+
+    assert run.commands == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("state", ["poweroff", "aborted", "saved"])
+async def test_start_vm_starts_a_stopped_machine(tmp_path: Path, state: str) -> None:
+    virtualbox, run = box(tmp_path, {"VBoxManage showvminfo": with_state(state)})
+
+    await virtualbox.start_vm("build")
+
+    assert run.commands[-1] == ["VBoxManage", "startvm", "build", "--type", "gui"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("state", ["running", "paused"])
+async def test_start_vm_leaves_other_states_alone(tmp_path: Path, state: str) -> None:
+    virtualbox, run = box(tmp_path, {"VBoxManage showvminfo": with_state(state)})
+
+    await virtualbox.start_vm("build")
+
+    assert run.commands == [["VBoxManage", "showvminfo", "build", "--machinereadable"]]
+
+
+@pytest.mark.anyio
+async def test_stop_vm_powers_off_a_running_machine(tmp_path: Path) -> None:
+    virtualbox, run = box(tmp_path, {"VBoxManage showvminfo": BUILD_RUNNING})
+
+    await virtualbox.stop_vm("build")
+
+    assert run.commands[-1] == ["VBoxManage", "controlvm", "build", "poweroff"]
+
+
+@pytest.mark.anyio
+async def test_stop_vm_leaves_a_stopped_machine_alone(tmp_path: Path) -> None:
+    virtualbox, run = box(tmp_path, {"VBoxManage showvminfo": with_state("poweroff")})
+
+    await virtualbox.stop_vm("build")
+
+    assert run.commands == [["VBoxManage", "showvminfo", "build", "--machinereadable"]]
+
+
+@pytest.mark.anyio
+async def test_destroy_vm_waits_out_the_lock_and_removes_the_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sleeps: list[float] = []
+
+    async def sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    attempts: list[list[str]] = []
+
+    def unregister(command: list[str]) -> str:
+        attempts.append(command)
+        if len(attempts) == 1:
+            raise locked()
+        return ""
+
+    virtualbox, run = box(
+        tmp_path,
+        {
+            "VBoxManage list vms": '"build" {u}\n',
+            "VBoxManage showvminfo": BUILD_RUNNING,
+            "VBoxManage unregistervm": unregister,
+        },
+    )
+    (virtualbox.directory / "build").mkdir()
+
+    assert await virtualbox.destroy_vm("build") is True
+
+    assert run.commands[2:] == [
+        ["VBoxManage", "controlvm", "build", "poweroff"],
+        ["VBoxManage", "unregistervm", "build", "--delete"],
+        ["VBoxManage", "unregistervm", "build", "--delete"],
+    ]
+    assert sleeps == [1]
+    assert not (virtualbox.directory / "build").exists()
+
+
+@pytest.mark.anyio
+async def test_destroy_vm_fails_at_once_on_another_error(tmp_path: Path) -> None:
+    error = CommandError(["VBoxManage"], 1, "", "VBoxManage: error: VBOX_E_FILE_ERROR")
+    virtualbox, run = box(
+        tmp_path,
+        {
+            "VBoxManage list vms": '"build" {u}\n',
+            "VBoxManage showvminfo": with_state("poweroff"),
+            "VBoxManage unregistervm": error,
+        },
+    )
+
+    with pytest.raises(CommandError, match="VBOX_E_FILE_ERROR"):
+        await virtualbox.destroy_vm("build")
+
+    assert len([command for command in run.commands if command[1] == "unregistervm"]) == 1
+
+
+@pytest.mark.anyio
+async def test_destroy_vm_removes_a_leftover_directory(tmp_path: Path) -> None:
+    virtualbox, run = box(tmp_path, {})
+    (virtualbox.directory / "build").mkdir()
+
+    assert await virtualbox.destroy_vm("build") is True
+
+    assert run.commands == [["VBoxManage", "list", "vms"]]
+    assert not (virtualbox.directory / "build").exists()
+
+
+@pytest.mark.anyio
+async def test_destroy_vm_reports_nothing_to_destroy(tmp_path: Path) -> None:
+    virtualbox, _ = box(tmp_path, {})
+
+    assert await virtualbox.destroy_vm("nope") is False
+
+
+@pytest.mark.anyio
+async def test_destroy_vm_refuses_the_templates_directory(tmp_path: Path) -> None:
+    virtualbox, _ = box(tmp_path, {})
+
+    with pytest.raises(RuntimeError, match="templates directory .*Templates"):
+        await virtualbox.destroy_vm("Templates")
+
+    assert virtualbox.templates.is_dir()
+
+
+@pytest.mark.anyio
+async def test_destroy_vm_refuses_a_symlink_out_of_the_directory(tmp_path: Path) -> None:
+    virtualbox, _ = box(tmp_path, {})
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "keep").write_text("")
+    (virtualbox.directory / "build").symlink_to(home)
+
+    with pytest.raises(RuntimeError, match=f"Refusing to remove {home} outside"):
+        await virtualbox.destroy_vm("build")
+
+    assert (home / "keep").exists()
