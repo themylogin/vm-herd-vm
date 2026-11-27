@@ -17,9 +17,12 @@ class FakeRun:
     def __init__(self, answers: dict[str, Answer]) -> None:
         self.answers = answers
         self.commands: list[list[str]] = []
+        self.unlogged_stdout: list[list[str]] = []
 
-    async def __call__(self, command: list[str]) -> str:
+    async def __call__(self, command: list[str], log_stdout: bool = True) -> str:
         self.commands.append(command)
+        if not log_stdout:
+            self.unlogged_stdout.append(command)
         line = shlex.join(command)
         for prefix, answer in self.answers.items():
             if line.startswith(prefix):

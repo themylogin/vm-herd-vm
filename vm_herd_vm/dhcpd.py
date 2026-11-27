@@ -19,4 +19,4 @@ class Dhcpd:
         self.run = run
 
     async def leases(self) -> dict[str, str]:
-        return parse_leases(await self.run(["ssh", self.host, "cat", self.path]))
+        return parse_leases(await self.run(["ssh", self.host, "cat", self.path], log_stdout=False))

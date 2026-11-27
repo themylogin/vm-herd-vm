@@ -1,8 +1,14 @@
 import asyncio
-from collections.abc import Awaitable, Callable
+import logging
 import shlex
+import time
+from typing import Protocol
 
-Run = Callable[[list[str]], Awaitable[str]]
+log = logging.getLogger(__name__)
+
+
+class Run(Protocol):
+    async def __call__(self, command: list[str], log_stdout: bool = True) -> str: ...
 
 
 class CommandError(RuntimeError):
@@ -14,15 +20,27 @@ class CommandError(RuntimeError):
         self.stderr = stderr
 
 
-async def run(command: list[str]) -> str:
+async def run(command: list[str], log_stdout: bool = True) -> str:
+    line = shlex.join(command)
+    log.debug("run: %s", line)
+    started = time.monotonic()
     process = await asyncio.create_subprocess_exec(
         *command,
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    stdout, stderr = await process.communicate()
+    stdout_bytes, stderr_bytes = await process.communicate()
     exit_code = await process.wait()
+    seconds = time.monotonic() - started
+    stdout = stdout_bytes.decode(errors="replace")
+    stderr = stderr_bytes.decode(errors="replace")
+    if log_stdout:
+        log.debug(
+            "%s exited with code %d in %.2f s\nstdout:\n%s\nstderr:\n%s", line, exit_code, seconds, stdout, stderr
+        )
+    else:
+        log.debug("%s exited with code %d in %.2f s\nstderr:\n%s", line, exit_code, seconds, stderr)
     if exit_code != 0:
-        raise CommandError(command, exit_code, stdout.decode(errors="replace"), stderr.decode(errors="replace"))
-    return stdout.decode(errors="replace")
+        raise CommandError(command, exit_code, stdout, stderr)
+    return stdout

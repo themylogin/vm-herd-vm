@@ -1,5 +1,6 @@
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+import logging
 import random
 
 from jsonrpcserver import Error, Result, Success
@@ -7,6 +8,8 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 from vm_herd_vm.ips import IpProvider
 from vm_herd_vm.vms import VmJson, VmProvider, VmSettings
+
+log = logging.getLogger(__name__)
 
 
 class NameParams(BaseModel):
@@ -84,7 +87,9 @@ async def create_vm(context: Context, **params: object) -> Result:
         if any(vm["name"] == name for vm in vms):
             return Error(-32602, f"VM {name!r} exists")
         used = {vm["mac"] for vm in vms if vm["mac"] is not None} | set(await context.ips.leases())
-        await context.vms.create_vm(name, request.template, request, generate_mac(used))
+        mac = generate_mac(used)
+        log.debug("MAC %s for %s; %d MACs in use", mac, name, len(used))
+        await context.vms.create_vm(name, request.template, request, mac)
         return Success(await find_vm(context, name))
     except (RuntimeError, OSError) as error:
         return Error(-32000, str(error))

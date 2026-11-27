@@ -1,5 +1,7 @@
 import asyncio
+import logging
 from pathlib import Path
+import re
 
 import pytest
 
@@ -59,13 +61,20 @@ def blank_disk(directory: Path, index: int) -> list[list[str]]:
     ]
 
 
+def assert_timed(message: str, head: str) -> None:
+    assert re.fullmatch(re.escape(head) + r" in \d+\.\d\d s", message)
+
+
 def template(virtualbox: VirtualBox, name: str, text: str) -> None:
     (virtualbox.templates / name).mkdir()
     (virtualbox.templates / name / "template.yaml").write_text(text)
 
 
 @pytest.mark.anyio
-async def test_list_templates_returns_the_parsed_template_files_sorted_by_name(tmp_path: Path) -> None:
+async def test_list_templates_returns_the_parsed_template_files_sorted_by_name(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="vm_herd_vm")
     virtualbox, _ = box(tmp_path, {})
     template(virtualbox, "Ubuntu-CLI", "cpus: 2\n")
     template(virtualbox, "TrueNAS-25.10", "cpus: 4\ndisks: 6\n")
@@ -75,6 +84,10 @@ async def test_list_templates_returns_the_parsed_template_files_sorted_by_name(t
     assert await virtualbox.list_templates() == [
         {"name": "TrueNAS-25.10", "template": {"cpus": 4, "disks": 6}},
         {"name": "Ubuntu-CLI", "template": {"cpus": 2}},
+    ]
+    assert caplog.messages == [
+        f"read {virtualbox.templates}/TrueNAS-25.10/template.yaml",
+        f"read {virtualbox.templates}/Ubuntu-CLI/template.yaml",
     ]
 
 
@@ -96,7 +109,10 @@ async def test_list_templates_of_a_missing_directory_is_empty(tmp_path: Path) ->
 
 
 @pytest.mark.anyio
-async def test_list_vms_reads_state_and_mac_of_each_machine_sorted_by_name(tmp_path: Path) -> None:
+async def test_list_vms_reads_state_and_mac_of_each_machine_sorted_by_name(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="vm_herd_vm")
     virtualbox, run = box(
         tmp_path,
         {
@@ -115,15 +131,22 @@ async def test_list_vms_reads_state_and_mac_of_each_machine_sorted_by_name(tmp_p
         ["VBoxManage", "showvminfo", "web", "--machinereadable"],
         ["VBoxManage", "showvminfo", "build", "--machinereadable"],
     ]
+    assert run.unlogged_stdout == run.commands[1:]
+    assert caplog.messages == [
+        "web: state poweroff, mac 08:00:27:00:00:01",
+        "build: state running, mac 08:00:27:a1:b2:c3",
+    ]
 
 
 @pytest.mark.anyio
-async def test_machine_without_macaddress1_has_no_mac(tmp_path: Path) -> None:
+async def test_machine_without_macaddress1_has_no_mac(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG, logger="vm_herd_vm")
     virtualbox, _ = box(
         tmp_path, {"VBoxManage list vms": '"build" {u}\n', "VBoxManage showvminfo": 'VMState="poweroff"\n'}
     )
 
     assert await virtualbox.list_vms() == [{"name": "build", "state": "poweroff", "mac": None}]
+    assert caplog.messages == ["build: state poweroff, mac None"]
 
 
 @pytest.mark.anyio
@@ -158,7 +181,10 @@ async def test_create_vm_with_efi_off_uses_bios_firmware(tmp_path: Path) -> None
 
 
 @pytest.mark.anyio
-async def test_create_vm_copies_the_template_disk_with_a_new_uuid(tmp_path: Path) -> None:
+async def test_create_vm_copies_the_template_disk_with_a_new_uuid(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="vm_herd_vm")
     virtualbox, run = box(tmp_path, {})
     run.answers["VBoxManage createvm"] = mkdir(virtualbox.directory / "build")
     template = virtualbox.templates / "Ubuntu-CLI"
@@ -178,6 +204,11 @@ async def test_create_vm_copies_the_template_disk_with_a_new_uuid(tmp_path: Path
     assert run.commands[2][-4:-2] == ["--portcount", "3"]
     assert (virtualbox.directory / "build" / "disk1.vdi").read_bytes() == b"template disk"
     assert not (virtualbox.directory / "build" / "disk2.vdi").exists()
+    vdi2 = virtualbox.directory / "build" / "disk2.vdi"
+    copy, copied, blank = caplog.messages
+    assert copy == f"copy {template}/disk1.vdi to {vdi1}"
+    assert_timed(copied, f"copied {template}/disk1.vdi to {vdi1}")
+    assert blank == f"no {template}/disk2.vdi; {vdi2} stays blank"
 
 
 @pytest.mark.anyio
@@ -203,12 +234,14 @@ async def test_start_vm_starts_a_stopped_machine(tmp_path: Path, state: str) -> 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("state", ["running", "paused"])
-async def test_start_vm_leaves_other_states_alone(tmp_path: Path, state: str) -> None:
+async def test_start_vm_leaves_other_states_alone(tmp_path: Path, state: str, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG, logger="vm_herd_vm")
     virtualbox, run = box(tmp_path, {"VBoxManage showvminfo": with_state(state)})
 
     await virtualbox.start_vm("build")
 
     assert run.commands == [["VBoxManage", "showvminfo", "build", "--machinereadable"]]
+    assert caplog.messages[-1] == f"build is {state}; no start"
 
 
 @pytest.mark.anyio
@@ -221,18 +254,21 @@ async def test_stop_vm_powers_off_a_running_machine(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_stop_vm_leaves_a_stopped_machine_alone(tmp_path: Path) -> None:
+async def test_stop_vm_leaves_a_stopped_machine_alone(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG, logger="vm_herd_vm")
     virtualbox, run = box(tmp_path, {"VBoxManage showvminfo": with_state("poweroff")})
 
     await virtualbox.stop_vm("build")
 
     assert run.commands == [["VBoxManage", "showvminfo", "build", "--machinereadable"]]
+    assert caplog.messages[-1] == "build is poweroff; no power off"
 
 
 @pytest.mark.anyio
 async def test_destroy_vm_waits_out_the_lock_and_removes_the_directory(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    caplog.set_level(logging.DEBUG, logger="vm_herd_vm")
     sleeps: list[float] = []
 
     async def sleep(delay: float) -> None:
@@ -265,6 +301,7 @@ async def test_destroy_vm_waits_out_the_lock_and_removes_the_directory(
         ["VBoxManage", "unregistervm", "build", "--delete"],
     ]
     assert sleeps == [1]
+    assert caplog.messages.count("build is locked; attempt 2 of 15 in 1 s") == 1
     assert not (virtualbox.directory / "build").exists()
 
 
@@ -287,7 +324,8 @@ async def test_destroy_vm_fails_at_once_on_another_error(tmp_path: Path) -> None
 
 
 @pytest.mark.anyio
-async def test_destroy_vm_removes_a_leftover_directory(tmp_path: Path) -> None:
+async def test_destroy_vm_removes_a_leftover_directory(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG, logger="vm_herd_vm")
     virtualbox, run = box(tmp_path, {})
     (virtualbox.directory / "build").mkdir()
 
@@ -295,6 +333,21 @@ async def test_destroy_vm_removes_a_leftover_directory(tmp_path: Path) -> None:
 
     assert run.commands == [["VBoxManage", "list", "vms"]]
     assert not (virtualbox.directory / "build").exists()
+    remove, removed = caplog.messages
+    assert remove == f"remove {virtualbox.directory}/build"
+    assert_timed(removed, f"removed {virtualbox.directory}/build")
+
+
+@pytest.mark.anyio
+async def test_destroy_vm_logs_a_missing_directory(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG, logger="vm_herd_vm")
+    virtualbox, _ = box(
+        tmp_path, {"VBoxManage list vms": '"build" {u}\n', "VBoxManage showvminfo": with_state("poweroff")}
+    )
+
+    assert await virtualbox.destroy_vm("build") is True
+
+    assert caplog.messages[-1] == f"no directory {virtualbox.directory}/build"
 
 
 @pytest.mark.anyio

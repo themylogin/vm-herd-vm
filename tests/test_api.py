@@ -1,4 +1,6 @@
+import logging
 import random
+import re
 from typing import Any
 
 import pytest
@@ -64,6 +66,44 @@ def test_notification_gets_no_body() -> None:
     response = client(FakeVms(), FakeIps()).post("/api", json={"jsonrpc": "2.0", "method": "list_vms"})
 
     assert response.status_code == 204
+
+
+def app_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [record.getMessage() for record in caplog.records if record.name == "vm_herd_vm.app"]
+
+
+def test_request_and_response_are_logged(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG, logger="vm_herd_vm")
+
+    response = client(vms_with_build(), FakeIps()).post(
+        "/api", content='{"jsonrpc": "2.0", "id": 1, "method": "list_vms"}'
+    )
+
+    request_line, response_line = app_lines(caplog)
+    assert request_line == 'request: {"jsonrpc": "2.0", "id": 1, "method": "list_vms"}'
+    logged = re.fullmatch(r"response in \d+\.\d\d s: (.*)", response_line)
+    assert logged is not None
+    assert logged[1] == response.text
+
+
+def test_failed_call_is_logged(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG, logger="vm_herd_vm")
+    vms = vms_with_build()
+    vms.error = RuntimeError("VBoxManage: error: The machine is already locked")
+
+    call(client(vms, FakeIps()), "start_vm", {"name": "build"})
+
+    response_line = app_lines(caplog)[1]
+    assert "-32000" in response_line
+    assert "already locked" in response_line
+
+
+def test_notification_is_logged(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG, logger="vm_herd_vm")
+
+    client(FakeVms(), FakeIps()).post("/api", content='{"jsonrpc": "2.0", "method": "list_vms"}')
+
+    assert re.fullmatch(r"no response in \d+\.\d\d s", app_lines(caplog)[1])
 
 
 def test_list_templates() -> None:
@@ -260,7 +300,8 @@ def test_create_vm_creates_and_returns_the_machine() -> None:
     assert item in call(test_client, "list_vms")["result"]
 
 
-def test_create_vm_picks_a_free_mac(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_create_vm_picks_a_free_mac(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG, logger="vm_herd_vm")
     draws = iter([0, 0, 1, 0, 0, 2, 0, 0, 3])
     monkeypatch.setattr(random, "randrange", lambda stop: next(draws))
     vms = FakeVms()
@@ -272,6 +313,8 @@ def test_create_vm_picks_a_free_mac(monkeypatch: pytest.MonkeyPatch) -> None:
     response = call(client(vms, ips), "create_vm", CREATE)
 
     assert response["result"]["mac"] == "08:00:27:00:00:03"
+    api_lines = [record.getMessage() for record in caplog.records if record.name == "vm_herd_vm.api"]
+    assert api_lines == ["MAC 08:00:27:00:00:03 for build; 2 MACs in use"]
 
 
 def test_create_vm_without_a_param() -> None:

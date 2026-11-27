@@ -1,13 +1,17 @@
 import asyncio
+import logging
 from pathlib import Path
 import re
 import shutil
+import time
 
 import yaml
 
 from vm_herd_vm.commands import CommandError, Run
 from vm_herd_vm.config import UniqueKeyLoader
 from vm_herd_vm.vms import TemplateJson, VmJson, VmSettings
+
+log = logging.getLogger(__name__)
 
 
 def format_mac(raw: str | None) -> str | None:
@@ -29,6 +33,7 @@ class VirtualBox:
     async def list_templates(self) -> list[TemplateJson]:
         templates: list[TemplateJson] = []
         for path in sorted(self.templates.glob("*/template.yaml")):
+            log.debug("read %s", path)
             try:
                 template = yaml.load(await asyncio.to_thread(path.read_text), UniqueKeyLoader)
             except yaml.YAMLError as error:
@@ -41,18 +46,17 @@ class VirtualBox:
         return names
 
     async def vm(self, name: str) -> VmJson:
-        text = await self.vboxmanage("showvminfo", name, "--machinereadable")
+        text = await self.run(["VBoxManage", "showvminfo", name, "--machinereadable"], log_stdout=False)
         info: dict[str, str] = dict(re.findall(r'^(\w+)="(.*)"$', text, re.MULTILINE))
         if "VMState" not in info:
             raise RuntimeError(f"VirtualBox reports no state for the machine {name!r}")
-        return {"name": name, "state": info["VMState"], "mac": format_mac(info.get("macaddress1"))}
+        vm: VmJson = {"name": name, "state": info["VMState"], "mac": format_mac(info.get("macaddress1"))}
+        log.debug("%s: state %s, mac %s", name, vm["state"], vm["mac"])
+        return vm
 
     async def list_vms(self) -> list[VmJson]:
         vms = [await self.vm(name) for name in await self.names()]
         return sorted(vms, key=lambda vm: vm["name"])
-
-    async def stopped(self, name: str) -> bool:
-        return (await self.vm(name))["state"] in {"poweroff", "aborted", "saved"}
 
     async def create_vm(self, name: str, template: str, settings: VmSettings, mac: str) -> None:
         vm_dir = self.directory / name
@@ -98,8 +102,13 @@ class VirtualBox:
                 # before the copy, then stamp a fresh UUID so two machines from one template do not
                 # collide on the UUID stored inside the template disk.
                 await self.vboxmanage("closemedium", "disk", str(vdi))
+                log.debug("copy %s to %s", source, vdi)
+                started = time.monotonic()
                 await asyncio.to_thread(shutil.copyfile, source, vdi)
+                log.debug("copied %s to %s in %.2f s", source, vdi, time.monotonic() - started)
                 await self.vboxmanage("internalcommands", "sethduuid", str(vdi))
+            else:
+                log.debug("no %s; %s stays blank", source, vdi)
             await self.vboxmanage(
                 "storageattach", name,
                 "--storagectl", "SATA",
@@ -110,11 +119,17 @@ class VirtualBox:
             )  # fmt: skip
 
     async def start_vm(self, name: str) -> None:
-        if await self.stopped(name):
+        state = (await self.vm(name))["state"]
+        if state in {"poweroff", "aborted", "saved"}:
             await self.vboxmanage("startvm", name, "--type", "gui")
+        else:
+            log.debug("%s is %s; no start", name, state)
 
     async def stop_vm(self, name: str) -> None:
-        if not await self.stopped(name):
+        state = (await self.vm(name))["state"]
+        if state in {"poweroff", "aborted", "saved"}:
+            log.debug("%s is %s; no power off", name, state)
+        else:
             await self.vboxmanage("controlvm", name, "poweroff")
 
     async def destroy_vm(self, name: str) -> bool:
@@ -124,20 +139,25 @@ class VirtualBox:
             await self.unregister(name)
         target = self.removable_dir(name)
         if target.is_dir():
+            log.debug("remove %s", target)
+            started = time.monotonic()
             await asyncio.to_thread(shutil.rmtree, target)
+            log.debug("removed %s in %.2f s", target, time.monotonic() - started)
             return True
+        log.debug("no directory %s", target)
         return registered
 
     async def unregister(self, name: str) -> None:
         # poweroff returns before VirtualBox releases the machine lock, so an unregister right
         # after it fails with VBOX_E_INVALID_OBJECT_STATE. Wait the lock out: 15 attempts, 1 s apart.
-        for _ in range(14):
+        for attempt in range(14):
             try:
                 await self.vboxmanage("unregistervm", name, "--delete")
                 return
             except CommandError as error:
                 if "is locked" not in str(error) and "VBOX_E_INVALID_OBJECT_STATE" not in str(error):
                     raise
+            log.debug("%s is locked; attempt %d of 15 in 1 s", name, attempt + 2)
             await asyncio.sleep(1)
         await self.vboxmanage("unregistervm", name, "--delete")
 

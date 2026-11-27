@@ -50,4 +50,5 @@ async def test_leases_are_read_over_ssh() -> None:
     leases = await Dhcpd("themylogin@192.168.0.1", "/var/lib/dhcp/dhcpd.leases", run).leases()
 
     assert run.commands == [["ssh", "themylogin@192.168.0.1", "cat", "/var/lib/dhcp/dhcpd.leases"]]
+    assert run.unlogged_stdout == run.commands
     assert leases["08:00:27:a1:b2:c3"] == "192.168.0.42"

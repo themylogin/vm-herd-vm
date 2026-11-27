@@ -32,6 +32,8 @@ uv sync
 uv run vm-herd-vm --listen 127.0.0.1:8743 --data-dir /home/themylogin/.vm-herd-vm
 ```
 
+The daemon writes its log to stderr. Each line has the form `<time> <LEVEL> <logger>: <message>`. The uvicorn lines use the same form. `--log-level` takes `debug`, `info`, `warning` or `error`. The default is `debug`. At `debug`, the log shows each request and response, each command with its exit code, time and output, and each step that runs no command. The log omits the output of `showvminfo` and of the lease read; one line per machine shows its state and MAC. `--log-level info` hides the debug lines and keeps the uvicorn lines.
+
 The API has no authentication. Any process that reaches the address can create and destroy machines. Bind to `127.0.0.1`, or to an address that the firewall limits to the vm-herd host.
 
 ## API
