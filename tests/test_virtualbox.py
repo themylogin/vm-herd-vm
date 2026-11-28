@@ -170,6 +170,112 @@ async def test_machine_without_state_fails(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
+async def test_list_vms_waits_out_the_lock_of_a_machine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="vm_herd_vm.virtualbox")
+    sleeps: list[float] = []
+
+    async def sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    attempts: list[list[str]] = []
+
+    def read_build(command: list[str]) -> str:
+        attempts.append(command)
+        if len(attempts) == 1:
+            raise locked()
+        return BUILD_RUNNING
+
+    virtualbox, run = box(
+        tmp_path,
+        {
+            "VBoxManage list vms": '"web" {u1}\n"build" {u2}\n',
+            "VBoxManage showvminfo web": with_state("poweroff"),
+            "VBoxManage showvminfo build": read_build,
+        },
+    )
+
+    assert await virtualbox.list_vms() == [
+        {"name": "build", "state": "running", "mac": "08:00:27:a1:b2:c3"},
+        {"name": "web", "state": "poweroff", "mac": "08:00:27:00:00:01"},
+    ]
+    assert run.commands == [
+        ["VBoxManage", "list", "vms"],
+        ["VBoxManage", "showvminfo", "web", "--machinereadable"],
+        ["VBoxManage", "showvminfo", "build", "--machinereadable"],
+        ["VBoxManage", "showvminfo", "build", "--machinereadable"],
+    ]
+    assert run.unlogged_stdout == run.commands[1:]
+    assert sleeps == [1]
+    assert caplog.messages == [
+        "web: state poweroff, mac 08:00:27:00:00:01",
+        "build is locked; attempt 2 of 15 in 1 s",
+        "build: state running, mac 08:00:27:a1:b2:c3",
+    ]
+
+
+@pytest.mark.anyio
+async def test_list_vms_fails_when_the_lock_outlasts_15_attempts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def sleep(delay: float) -> None:
+        pass
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    virtualbox, run = box(tmp_path, {"VBoxManage list vms": '"build" {u}\n', "VBoxManage showvminfo": locked()})
+
+    with pytest.raises(CommandError, match="VBOX_E_INVALID_OBJECT_STATE"):
+        await virtualbox.list_vms()
+
+    assert run.commands[1:] == [["VBoxManage", "showvminfo", "build", "--machinereadable"]] * 15
+
+
+@pytest.mark.anyio
+async def test_list_vms_fails_at_once_on_another_read_error(tmp_path: Path) -> None:
+    virtualbox, run = box(
+        tmp_path,
+        {
+            "VBoxManage list vms": '"build" {u}\n',
+            "VBoxManage showvminfo": CommandError(
+                ["VBoxManage"], 1, "", "VBoxManage: error: Details: code VBOX_E_OBJECT_NOT_FOUND (0x80bb0001)"
+            ),
+        },
+    )
+
+    with pytest.raises(CommandError, match="VBOX_E_OBJECT_NOT_FOUND"):
+        await virtualbox.list_vms()
+
+    assert run.commands[1:] == [["VBoxManage", "showvminfo", "build", "--machinereadable"]]
+
+
+@pytest.mark.anyio
+async def test_start_vm_waits_out_the_lock_of_the_state_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def sleep(delay: float) -> None:
+        pass
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    attempts: list[list[str]] = []
+
+    def read_build(command: list[str]) -> str:
+        attempts.append(command)
+        if len(attempts) == 1:
+            raise CommandError(["VBoxManage"], 1, "", "VBoxManage: error: The machine 'build' is locked")
+        return with_state("poweroff")
+
+    virtualbox, run = box(tmp_path, {"VBoxManage showvminfo": read_build})
+
+    await virtualbox.start_vm("build")
+
+    assert run.commands == [
+        ["VBoxManage", "showvminfo", "build", "--machinereadable"],
+        ["VBoxManage", "showvminfo", "build", "--machinereadable"],
+        ["VBoxManage", "startvm", "build", "--type", "headless"],
+    ]
+
+
+@pytest.mark.anyio
 async def test_create_vm_runs_the_efi_sequence_with_blank_disks(tmp_path: Path) -> None:
     virtualbox, run = box(tmp_path, {})
     run.answers["VBoxManage createvm"] = mkdir(virtualbox.directory / "build")

@@ -47,7 +47,7 @@ class VirtualBox:
         return names
 
     async def vm(self, name: str) -> VmJson:
-        text = await self.run(["VBoxManage", "showvminfo", name, "--machinereadable"], log_stdout=False)
+        text = await self.retry_locked(name, "showvminfo", name, "--machinereadable", log_stdout=False)
         info: dict[str, str] = dict(re.findall(r'^(\w+)="(.*)"$', text, re.MULTILINE))
         if "VMState" not in info:
             raise RuntimeError(f"VirtualBox reports no state for the machine {name!r}")
@@ -210,20 +210,19 @@ class VirtualBox:
     async def unregister(self, name: str) -> None:
         await self.retry_locked(name, "unregistervm", name, "--delete")
 
-    async def retry_locked(self, name: str, *args: str) -> None:
+    async def retry_locked(self, name: str, *args: str, log_stdout: bool = True) -> str:
         # VirtualBox holds the machine lock for a short time after a power off or a guest reboot,
         # and a command in that window fails with VBOX_E_INVALID_OBJECT_STATE. Wait the lock out:
         # 15 attempts, 1 s apart.
         for attempt in range(14):
             try:
-                await self.vboxmanage(*args)
-                return
+                return await self.run(["VBoxManage", *args], log_stdout=log_stdout)
             except CommandError as error:
                 if "is locked" not in str(error) and "VBOX_E_INVALID_OBJECT_STATE" not in str(error):
                     raise
             log.debug("%s is locked; attempt %d of 15 in 1 s", name, attempt + 2)
             await asyncio.sleep(1)
-        await self.vboxmanage(*args)
+        return await self.run(["VBoxManage", *args], log_stdout=log_stdout)
 
     async def eject_iso(self, name: str) -> None:
         text = await self.run(["VBoxManage", "showvminfo", name, "--machinereadable"], log_stdout=False)

@@ -62,7 +62,7 @@ curl -s http://127.0.0.1:8743/api -d '{"jsonrpc": "2.0", "id": 1, "method": "lis
 {"jsonrpc": "2.0", "id": 1, "result": [{"name": "build", "state": "running", "mac": "08:00:27:a1:b2:c3"}]}
 ```
 
-Every machine VirtualBox knows, sorted by name. `state` is the VirtualBox `VMState`, for example `running`, `poweroff`, `saved`, `paused` or `aborted`. `mac` is the MAC of the first adapter, or `null`.
+Every machine VirtualBox knows, sorted by name. `state` is the VirtualBox `VMState`, for example `running`, `poweroff`, `saved`, `paused` or `aborted`. `mac` is the MAC of the first adapter, or `null`. When VirtualBox holds the lock of a machine, the daemon retries its read up to 15 times, 1 s apart.
 
 ### create_vm
 
