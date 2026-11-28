@@ -2,6 +2,7 @@ import asyncio
 import logging
 from pathlib import Path
 import re
+import shutil
 
 import pytest
 
@@ -223,13 +224,92 @@ async def test_create_vm_refuses_an_existing_directory(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
+async def test_create_template_copies_the_disks_and_writes_the_template_file_last(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="vm_herd_vm")
+    virtualbox, run = box(tmp_path, {})
+    build = virtualbox.directory / "build"
+    build.mkdir()
+    (build / "disk1.vdi").write_bytes(b"disk one")
+    (build / "disk2.vdi").write_bytes(b"disk two")
+    (build / "disk4.vdi").write_bytes(b"disk four")
+
+    await virtualbox.create_template("build", "Ubuntu-CLI", {"cpus": 2, "disks": 6})
+
+    target = virtualbox.templates / "Ubuntu-CLI"
+    assert (target / "disk1.vdi").read_bytes() == b"disk one"
+    assert (target / "disk2.vdi").read_bytes() == b"disk two"
+    assert not (target / "disk4.vdi").exists()
+    assert run.commands == []
+    assert await virtualbox.list_templates() == [{"name": "Ubuntu-CLI", "template": {"cpus": 2, "disks": 6}}]
+    copy1, copied1, copy2, copied2, stop, write, read = caplog.messages
+    assert copy1 == f"copy {build}/disk1.vdi to {target}/disk1.vdi"
+    assert_timed(copied1, f"copied {build}/disk1.vdi to {target}/disk1.vdi")
+    assert copy2 == f"copy {build}/disk2.vdi to {target}/disk2.vdi"
+    assert_timed(copied2, f"copied {build}/disk2.vdi to {target}/disk2.vdi")
+    assert stop == f"no {build}/disk3.vdi; 2 disks copied"
+    assert write == f"write {target}/template.yaml"
+    assert read == f"read {target}/template.yaml"
+
+
+@pytest.mark.anyio
+async def test_create_template_refuses_an_existing_directory(tmp_path: Path) -> None:
+    virtualbox, _ = box(tmp_path, {})
+    (virtualbox.templates / "Blank").mkdir()
+    (virtualbox.templates / "Blank" / "disk1.vdi").write_bytes(b"blank disk")
+
+    with pytest.raises(RuntimeError, match=f"Directory {virtualbox.templates}/Blank exists"):
+        await virtualbox.create_template("build", "Blank", {"cpus": 2})
+
+    assert [path.name for path in (virtualbox.templates / "Blank").iterdir()] == ["disk1.vdi"]
+    assert (virtualbox.templates / "Blank" / "disk1.vdi").read_bytes() == b"blank disk"
+
+
+@pytest.mark.anyio
+async def test_create_template_creates_a_missing_templates_directory(tmp_path: Path) -> None:
+    virtualbox, _ = box(tmp_path, {})
+    virtualbox.templates.rmdir()
+
+    await virtualbox.create_template("build", "Ubuntu-CLI", {"cpus": 2})
+
+    assert await virtualbox.list_templates() == [{"name": "Ubuntu-CLI", "template": {"cpus": 2}}]
+
+
+@pytest.mark.anyio
+async def test_create_template_removes_the_directory_when_a_copy_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="vm_herd_vm")
+    virtualbox, _ = box(tmp_path, {})
+    build = virtualbox.directory / "build"
+    build.mkdir()
+    (build / "disk1.vdi").write_bytes(b"disk one")
+    (build / "disk2.vdi").write_bytes(b"disk two")
+    copyfile = shutil.copyfile
+
+    def failing_copyfile(source: Path, target: Path) -> object:
+        if source.name == "disk2.vdi":
+            raise OSError("No space left on device")
+        return copyfile(source, target)
+
+    monkeypatch.setattr(shutil, "copyfile", failing_copyfile)
+
+    with pytest.raises(OSError, match="No space left on device"):
+        await virtualbox.create_template("build", "Ubuntu-CLI", {"cpus": 2})
+
+    assert not (virtualbox.templates / "Ubuntu-CLI").exists()
+    assert caplog.messages[-1] == f"remove {virtualbox.templates}/Ubuntu-CLI"
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("state", ["poweroff", "aborted", "saved"])
 async def test_start_vm_starts_a_stopped_machine(tmp_path: Path, state: str) -> None:
     virtualbox, run = box(tmp_path, {"VBoxManage showvminfo": with_state(state)})
 
     await virtualbox.start_vm("build")
 
-    assert run.commands[-1] == ["VBoxManage", "startvm", "build", "--type", "gui"]
+    assert run.commands[-1] == ["VBoxManage", "startvm", "build", "--type", "headless"]
 
 
 @pytest.mark.anyio

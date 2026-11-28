@@ -390,3 +390,88 @@ def test_create_vm_when_the_leases_cannot_be_read() -> None:
     assert code == -32000
     assert "Connection refused" in message
     assert vms.calls == []
+
+
+@pytest.mark.parametrize("state", ["poweroff", "aborted"])
+def test_create_template_from_a_stopped_machine(state: str) -> None:
+    vms = vms_with_build()
+    vms.vms[0]["state"] = state
+    test_client = client(vms, FakeIps())
+
+    response = call(test_client, "create_template", {"vm": "build", "name": "Debian", "template": {"cpus": 2}})
+
+    assert response == {"jsonrpc": "2.0", "id": 1, "result": None}
+    assert vms.calls == [("create_template", "build", "Debian", {"cpus": 2})]
+    assert {"name": "Debian", "template": {"cpus": 2}} in call(test_client, "list_templates")["result"]
+
+
+def test_create_template_without_a_param() -> None:
+    vms = vms_with_build()
+
+    response = call(client(vms, FakeIps()), "create_template", {"vm": "build", "name": "Debian"})
+
+    code, message = error(response)
+    assert code == -32602
+    assert "template" in message
+    assert vms.calls == []
+
+
+def test_create_template_with_a_wrong_type() -> None:
+    vms = vms_with_build()
+
+    response = call(client(vms, FakeIps()), "create_template", {"vm": 5, "name": "Debian", "template": {}})
+
+    code, message = error(response)
+    assert code == -32602
+    assert "vm" in message
+    assert vms.calls == []
+
+
+def test_create_template_of_an_unknown_machine() -> None:
+    vms = vms_with_build()
+
+    response = call(client(vms, FakeIps()), "create_template", {"vm": "nope", "name": "Debian", "template": {}})
+
+    assert error(response) == (-32602, "No VM named 'nope'")
+    assert vms.calls == []
+
+
+def test_create_template_of_a_running_machine() -> None:
+    vms = vms_with_build()
+
+    response = call(client(vms, FakeIps()), "create_template", {"vm": "build", "name": "Debian", "template": {}})
+
+    assert error(response) == (-32602, "VM 'build' is running; power it off first")
+    assert vms.calls == []
+
+
+def test_create_template_with_a_listed_name() -> None:
+    vms = vms_with_build()
+    vms.vms[0]["state"] = "poweroff"
+
+    response = call(client(vms, FakeIps()), "create_template", {"vm": "build", "name": "Ubuntu-CLI", "template": {}})
+
+    assert error(response) == (-32602, "Template 'Ubuntu-CLI' exists")
+    assert vms.calls == []
+
+
+def test_create_template_with_a_slash_in_the_name() -> None:
+    vms = vms_with_build()
+    vms.vms[0]["state"] = "poweroff"
+
+    response = call(client(vms, FakeIps()), "create_template", {"vm": "build", "name": "a/b", "template": {}})
+
+    assert error(response) == (-32602, "Invalid template name 'a/b'")
+    assert vms.calls == []
+
+
+def test_create_template_provider_failure_lists_no_template() -> None:
+    vms = vms_with_build()
+    vms.vms[0]["state"] = "poweroff"
+    vms.error = RuntimeError("copy of disk2.vdi failed")
+    test_client = client(vms, FakeIps())
+
+    response = call(test_client, "create_template", {"vm": "build", "name": "Debian", "template": {}})
+
+    assert error(response) == (-32000, "copy of disk2.vdi failed")
+    assert "Debian" not in [template["name"] for template in call(test_client, "list_templates")["result"]]

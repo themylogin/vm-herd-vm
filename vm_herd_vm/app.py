@@ -23,6 +23,7 @@ def create_app(context: api.Context) -> Starlette:
                 "list_templates": api.list_templates,
                 "list_vms": api.list_vms,
                 "create_vm": api.create_vm,
+                "create_template": api.create_template,
                 "start_vm": api.start_vm,
                 "stop_vm": api.stop_vm,
                 "destroy_vm": api.destroy_vm,

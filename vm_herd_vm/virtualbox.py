@@ -118,10 +118,33 @@ class VirtualBox:
                 "--medium", str(vdi),
             )  # fmt: skip
 
+    async def create_template(self, vm: str, name: str, template: object) -> None:
+        target = self.templates / name
+        if target.exists():
+            raise RuntimeError(f"Directory {target} exists")
+        target.mkdir(parents=True)
+        try:
+            index = 1
+            while (source := self.directory / vm / f"disk{index}.vdi").is_file():
+                copy = target / f"disk{index}.vdi"
+                log.debug("copy %s to %s", source, copy)
+                started = time.monotonic()
+                await asyncio.to_thread(shutil.copyfile, source, copy)
+                log.debug("copied %s to %s in %.2f s", source, copy, time.monotonic() - started)
+                index += 1
+            log.debug("no %s; %d disks copied", source, index - 1)
+            path = target / "template.yaml"
+            log.debug("write %s", path)
+            await asyncio.to_thread(path.write_text, yaml.safe_dump(template))
+        except BaseException:
+            log.debug("remove %s", target)
+            await asyncio.to_thread(shutil.rmtree, target)
+            raise
+
     async def start_vm(self, name: str) -> None:
         state = (await self.vm(name))["state"]
         if state in {"poweroff", "aborted", "saved"}:
-            await self.vboxmanage("startvm", name, "--type", "gui")
+            await self.vboxmanage("startvm", name, "--type", "headless")
         else:
             log.debug("%s is %s; no start", name, state)
 

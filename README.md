@@ -4,7 +4,7 @@ A daemon on the workstation that manages the VMs of vm-herd over JSON-RPC. It li
 
 ## Requirements
 
-- `VBoxManage` on `PATH`. The daemon runs as the user who owns the machines, inside that user's desktop session, because `start_vm` opens the VirtualBox GUI.
+- `VBoxManage` on `PATH`. The daemon runs as the user who owns the machines. `start_vm` starts a machine headless, without a window.
 - Key-based `ssh` to the DHCP host for the user who runs the daemon.
 - [uv](https://docs.astral.sh/uv/).
 
@@ -91,6 +91,23 @@ curl -s http://127.0.0.1:8743/api -d '{
 
 All params are required. `memory` is in MB, `disk_size` in GB. The machine gets `disks` SATA disks in `<vm.directory>/<name>`. Disk `n` starts as a copy of `<vm.templates>/<template>/disk<n>.vdi` when that file exists, and as a blank disk of `disk_size` GB otherwise. The MAC is a free `08:00:27:xx:xx:xx` address: no machine and no lease holds it. The call returns when the disks are copied. It does not start the machine. A failed call leaves what it made; `destroy_vm` removes it.
 
+### create_template
+
+```sh
+curl -s http://127.0.0.1:8743/api -d '{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "create_template",
+  "params": {"vm": "build", "name": "Ubuntu-CLI", "template": {"cpus": 2}}
+}'
+```
+
+```json
+{"jsonrpc": "2.0", "id": 1, "result": null}
+```
+
+All params are required. `vm` names a machine in state `poweroff` or `aborted`. `name` is the new template, and it follows the rules of a VM name. `template` is any JSON value. The daemon copies `disk1.vdi`, `disk2.vdi` and so on from `<vm.directory>/<vm>` to `<vm.templates>/<name>`, and stops at the first missing number. Then it writes `template` as YAML to `template.yaml`, so a later `list_templates` returns the same value. The call fails when `<vm.templates>/<name>` exists. A failed call removes the template directory that it made.
+
 ### start_vm, stop_vm, destroy_vm
 
 ```sh
@@ -124,7 +141,7 @@ The daemon runs `ssh <ip.host> cat <ip.path>` and returns the IP of the last lea
 | `-32700` | The body is not JSON. |
 | `-32600` | The body is not a JSON-RPC 2.0 request. |
 | `-32601` | The method is unknown. |
-| `-32602` | A param is wrong, the name is unknown or taken, or the template is unknown. The message names it. |
+| `-32602` | A param is wrong, the name is unknown or taken, the template is unknown, or the machine is not powered off. The message names it. |
 | `-32000` | The call failed. The message holds the output of the failed `VBoxManage` or `ssh` command. |
 
 ## Check

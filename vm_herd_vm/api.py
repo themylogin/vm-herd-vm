@@ -23,6 +23,14 @@ class CreateVmParams(VmSettings):
     template: str
 
 
+class CreateTemplateParams(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    vm: str
+    name: str
+    template: object
+
+
 @dataclass
 class Context:
     vms: VmProvider
@@ -32,6 +40,10 @@ class Context:
 def invalid(error: ValidationError) -> Result:
     problems = [f"{'.'.join(str(part) for part in item['loc'])}: {item['msg']}" for item in error.errors()]
     return Error(-32602, "; ".join(problems))
+
+
+def invalid_name(name: str) -> bool:
+    return not name or "/" in name or "\0" in name or name in (".", "..")
 
 
 def generate_mac(used: set[str]) -> str:
@@ -78,7 +90,7 @@ async def create_vm(context: Context, **params: object) -> Result:
     except ValidationError as error:
         return invalid(error)
     name = request.name
-    if not name or "/" in name or "\0" in name or name in (".", ".."):
+    if invalid_name(name):
         return Error(-32602, f"Invalid VM name {name!r}")
     try:
         if request.template not in [template["name"] for template in await context.vms.list_templates()]:
@@ -91,6 +103,27 @@ async def create_vm(context: Context, **params: object) -> Result:
         log.debug("MAC %s for %s; %d MACs in use", mac, name, len(used))
         await context.vms.create_vm(name, request.template, request, mac)
         return Success(await find_vm(context, name))
+    except (RuntimeError, OSError) as error:
+        return Error(-32000, str(error))
+
+
+async def create_template(context: Context, **params: object) -> Result:
+    try:
+        request = CreateTemplateParams.model_validate(params)
+    except ValidationError as error:
+        return invalid(error)
+    if invalid_name(request.name):
+        return Error(-32602, f"Invalid template name {request.name!r}")
+    try:
+        if request.name in [template["name"] for template in await context.vms.list_templates()]:
+            return Error(-32602, f"Template {request.name!r} exists")
+        vm = await find_vm(context, request.vm)
+        if vm is None:
+            return Error(-32602, f"No VM named {request.vm!r}")
+        if vm["state"] not in {"poweroff", "aborted"}:
+            return Error(-32602, f"VM {request.vm!r} is {vm['state']}; power it off first")
+        await context.vms.create_template(request.vm, request.name, request.template)
+        return Success(None)
     except (RuntimeError, OSError) as error:
         return Error(-32000, str(error))
 

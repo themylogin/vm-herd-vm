@@ -57,6 +57,11 @@ class FakeVms:
         self.vms.append({"name": name, "state": "poweroff", "mac": mac})
         self.fail()
 
+    async def create_template(self, vm: str, name: str, template: object) -> None:
+        self.calls.append(("create_template", vm, name, template))
+        self.fail()
+        self.templates.append({"name": name, "template": template})
+
     async def start_vm(self, name: str) -> None:
         self.calls.append(("start_vm", name))
         self.fail()
