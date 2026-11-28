@@ -37,6 +37,17 @@ def locked() -> CommandError:
     return CommandError(["VBoxManage"], 1, "", "VBoxManage: error: VBOX_E_INVALID_OBJECT_STATE (0x80bb0007)")
 
 
+VBOX_WITHOUT_DVD = (
+    '<VirtualBox xmlns="http://www.virtualbox.org/" version="1.19-linux">'
+    '<Machine name="build"><MediaRegistry><HardDisks/></MediaRegistry></Machine></VirtualBox>'
+)
+VBOX_WITH_ISO = (
+    '<VirtualBox xmlns="http://www.virtualbox.org/" version="1.19-linux"><Machine name="build"><MediaRegistry>'
+    '<HardDisks/><DVDImages><Image uuid="{3f2a-iso}" location="/home/themylogin/iso/TrueNAS-25.10.iso"/>'
+    "</DVDImages></MediaRegistry></Machine></VirtualBox>"
+)
+
+
 def with_state(state: str) -> str:
     return f'VMState="{state}"\nmacaddress1="080027000001"\n'
 
@@ -401,15 +412,16 @@ async def test_destroy_vm_waits_out_the_lock_and_removes_the_directory(
         tmp_path,
         {
             "VBoxManage list vms": '"build" {u}\n',
-            "VBoxManage showvminfo": BUILD_RUNNING,
+            "VBoxManage showvminfo": f'{BUILD_RUNNING}CfgFile="{tmp_path}/vms/build/build.vbox"\n',
             "VBoxManage unregistervm": unregister,
         },
     )
     (virtualbox.directory / "build").mkdir()
+    (virtualbox.directory / "build" / "build.vbox").write_text(VBOX_WITHOUT_DVD)
 
     assert await virtualbox.destroy_vm("build") is True
 
-    assert run.commands[2:] == [
+    assert run.commands[3:] == [
         ["VBoxManage", "controlvm", "build", "poweroff"],
         ["VBoxManage", "unregistervm", "build", "--delete"],
         ["VBoxManage", "unregistervm", "build", "--delete"],
@@ -426,10 +438,11 @@ async def test_destroy_vm_fails_at_once_on_another_error(tmp_path: Path) -> None
         tmp_path,
         {
             "VBoxManage list vms": '"build" {u}\n',
-            "VBoxManage showvminfo": with_state("poweroff"),
+            "VBoxManage showvminfo": f'{with_state("poweroff")}CfgFile="{tmp_path}/build.vbox"\n',
             "VBoxManage unregistervm": error,
         },
     )
+    (tmp_path / "build.vbox").write_text(VBOX_WITHOUT_DVD)
 
     with pytest.raises(CommandError, match="VBOX_E_FILE_ERROR"):
         await virtualbox.destroy_vm("build")
@@ -456,8 +469,13 @@ async def test_destroy_vm_removes_a_leftover_directory(tmp_path: Path, caplog: p
 async def test_destroy_vm_logs_a_missing_directory(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.DEBUG, logger="vm_herd_vm")
     virtualbox, _ = box(
-        tmp_path, {"VBoxManage list vms": '"build" {u}\n', "VBoxManage showvminfo": with_state("poweroff")}
+        tmp_path,
+        {
+            "VBoxManage list vms": '"build" {u}\n',
+            "VBoxManage showvminfo": f'{with_state("poweroff")}CfgFile="{tmp_path}/build.vbox"\n',
+        },
     )
+    (tmp_path / "build.vbox").write_text(VBOX_WITHOUT_DVD)
 
     assert await virtualbox.destroy_vm("build") is True
 
@@ -495,6 +513,101 @@ async def test_destroy_vm_refuses_a_symlink_out_of_the_directory(tmp_path: Path)
     assert (home / "keep").exists()
 
 
+@pytest.mark.anyio
+async def test_dvd_images_reads_the_media_registry_of_the_config_file(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="vm_herd_vm.virtualbox")
+    (tmp_path / "build.vbox").write_text(VBOX_WITH_ISO)
+    virtualbox, run = box(tmp_path, {"VBoxManage showvminfo": f'VMState="poweroff"\nCfgFile="{tmp_path}/build.vbox"\n'})
+
+    assert await virtualbox.dvd_images("build") == ["{3f2a-iso}"]
+
+    assert run.unlogged_stdout == ["VBoxManage showvminfo build --machinereadable".split()]
+    assert caplog.messages == ["build: DVD images ['{3f2a-iso}']"]
+
+
+@pytest.mark.anyio
+async def test_dvd_images_of_a_machine_without_dvd(tmp_path: Path) -> None:
+    (tmp_path / "build.vbox").write_text(VBOX_WITHOUT_DVD)
+    virtualbox, _ = box(tmp_path, {"VBoxManage showvminfo": f'VMState="poweroff"\nCfgFile="{tmp_path}/build.vbox"\n'})
+
+    assert await virtualbox.dvd_images("build") == []
+
+
+@pytest.mark.anyio
+async def test_dvd_images_without_a_config_file_fails(tmp_path: Path) -> None:
+    virtualbox, _ = box(tmp_path, {"VBoxManage showvminfo": 'VMState="poweroff"\n'})
+
+    with pytest.raises(RuntimeError, match="VirtualBox reports no config file for the machine 'build'"):
+        await virtualbox.dvd_images("build")
+
+
+@pytest.mark.anyio
+async def test_destroy_vm_closes_the_iso_after_the_unregister(tmp_path: Path) -> None:
+    virtualbox, run = box(
+        tmp_path,
+        {
+            "VBoxManage list vms": '"build" {u}\n',
+            "VBoxManage showvminfo": f'VMState="poweroff"\nCfgFile="{tmp_path}/vms/build/build.vbox"\n',
+        },
+    )
+    (virtualbox.directory / "build").mkdir()
+    (virtualbox.directory / "build" / "build.vbox").write_text(VBOX_WITH_ISO)
+
+    assert await virtualbox.destroy_vm("build") is True
+
+    assert run.commands[-2:] == [
+        "VBoxManage unregistervm build --delete".split(),
+        "VBoxManage closemedium dvd {3f2a-iso}".split(),
+    ]
+    assert not (virtualbox.directory / "build").exists()
+
+
+@pytest.mark.anyio
+async def test_destroy_vm_leaves_an_iso_that_another_machine_holds(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="vm_herd_vm.virtualbox")
+    locked_for_reading = CommandError(
+        ["VBoxManage"], 1, "", "VBoxManage: error: Medium '{3f2a-iso}' is locked for reading by another task"
+    )
+    virtualbox, _ = box(
+        tmp_path,
+        {
+            "VBoxManage list vms": '"build" {u}\n',
+            "VBoxManage showvminfo": f'VMState="poweroff"\nCfgFile="{tmp_path}/vms/build/build.vbox"\n',
+            "VBoxManage closemedium": locked_for_reading,
+        },
+    )
+    (virtualbox.directory / "build").mkdir()
+    (virtualbox.directory / "build" / "build.vbox").write_text(VBOX_WITH_ISO)
+
+    assert await virtualbox.destroy_vm("build") is True
+
+    assert not (virtualbox.directory / "build").exists()
+    assert caplog.messages[-1] == "{3f2a-iso} is in use; not closed"
+
+
+@pytest.mark.anyio
+async def test_destroy_vm_fails_when_the_close_fails(tmp_path: Path) -> None:
+    virtualbox, _ = box(
+        tmp_path,
+        {
+            "VBoxManage list vms": '"build" {u}\n',
+            "VBoxManage showvminfo": f'VMState="poweroff"\nCfgFile="{tmp_path}/vms/build/build.vbox"\n',
+            "VBoxManage closemedium": CommandError(["VBoxManage"], 1, "", "VBoxManage: error: VBOX_E_FILE_ERROR"),
+        },
+    )
+    (virtualbox.directory / "build").mkdir()
+    (virtualbox.directory / "build" / "build.vbox").write_text(VBOX_WITH_ISO)
+
+    with pytest.raises(CommandError, match="VBOX_E_FILE_ERROR"):
+        await virtualbox.destroy_vm("build")
+
+    assert not (virtualbox.directory / "build").exists()
+
+
 DVD_WITH_ISO = (
     'VMState="running"\n"SATA-1-0"="/vms/build/disk1.vdi"\n'
     '"SATA-4-0"="/home/themylogin/iso/TrueNAS-25.10.iso"\n"SATA-IsEjected-4-0"="off"\n'
@@ -506,16 +619,12 @@ EJECT = (
 
 
 @pytest.mark.anyio
-async def test_eject_iso_empties_the_drive_and_closes_the_iso(tmp_path: Path) -> None:
+async def test_eject_iso_empties_the_drive_and_keeps_the_iso_open(tmp_path: Path) -> None:
     virtualbox, run = box(tmp_path, {"VBoxManage showvminfo": DVD_WITH_ISO})
 
     await virtualbox.eject_iso("build")
 
-    assert run.commands == [
-        "VBoxManage showvminfo build --machinereadable".split(),
-        EJECT.split(),
-        "VBoxManage closemedium dvd /home/themylogin/iso/TrueNAS-25.10.iso".split(),
-    ]
+    assert run.commands == ["VBoxManage showvminfo build --machinereadable".split(), EJECT.split()]
     assert run.unlogged_stdout == [run.commands[0]]
 
 
@@ -565,32 +674,6 @@ async def test_eject_iso_waits_out_the_lock(
 
     await virtualbox.eject_iso("build")
 
-    assert run.commands[1:] == [
-        EJECT.split(),
-        EJECT.split(),
-        "VBoxManage closemedium dvd /home/themylogin/iso/TrueNAS-25.10.iso".split(),
-    ]
+    assert run.commands[1:] == [EJECT.split(), EJECT.split()]
     assert sleeps == [1]
     assert caplog.messages == ["build is locked; attempt 2 of 15 in 1 s"]
-
-
-@pytest.mark.anyio
-async def test_eject_iso_leaves_an_iso_that_another_machine_holds(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    caplog.set_level(logging.DEBUG, logger="vm_herd_vm.virtualbox")
-    in_use = CommandError(["VBoxManage"], 1, "", "VBoxManage: error: VBOX_E_OBJECT_IN_USE (0x80bb000c)")
-    virtualbox, _ = box(tmp_path, {"VBoxManage showvminfo": DVD_WITH_ISO, "VBoxManage closemedium": in_use})
-
-    await virtualbox.eject_iso("build")
-
-    assert caplog.messages == ["/home/themylogin/iso/TrueNAS-25.10.iso is in use; not closed"]
-
-
-@pytest.mark.anyio
-async def test_eject_iso_fails_when_the_close_fails(tmp_path: Path) -> None:
-    failure = CommandError(["VBoxManage"], 1, "", "VBoxManage: error: VBOX_E_FILE_ERROR")
-    virtualbox, _ = box(tmp_path, {"VBoxManage showvminfo": DVD_WITH_ISO, "VBoxManage closemedium": failure})
-
-    with pytest.raises(CommandError, match="VBOX_E_FILE_ERROR"):
-        await virtualbox.eject_iso("build")

@@ -123,7 +123,7 @@ curl -s http://127.0.0.1:8743/api -d '{"jsonrpc": "2.0", "id": 1, "method": "sta
 
 - `start_vm` starts a machine in state `poweroff`, `aborted` or `saved`, and does nothing for other states.
 - `stop_vm` powers a machine off, and does nothing for `poweroff`, `aborted` and `saved`.
-- `destroy_vm` powers the machine off, unregisters it with its disks, and removes `<vm.directory>/<name>`. It also removes a leftover directory of a machine that VirtualBox no longer knows. It never removes `vm.templates` or a path outside `vm.directory`.
+- `destroy_vm` powers the machine off, unregisters it with its disks, and removes `<vm.directory>/<name>`. Then it closes the DVD images of the machine in VirtualBox, and leaves an ISO that another machine holds. It also removes a leftover directory of a machine that VirtualBox no longer knows. It never removes `vm.templates` or a path outside `vm.directory`.
 
 ### eject_iso
 
@@ -135,7 +135,7 @@ curl -s http://127.0.0.1:8743/api -d '{"jsonrpc": "2.0", "id": 1, "method": "eje
 {"jsonrpc": "2.0", "id": 1, "result": null}
 ```
 
-The daemon empties the DVD drive and closes the ISO in VirtualBox. This works while the machine runs, so the next boot starts from the disks. vm-herd calls it right after the installer starts its reboot. When VirtualBox holds a lock, the daemon retries up to 15 times, 1 s apart. An ISO that another machine still holds stays open. A machine with an empty drive or no drive gets no command.
+The daemon empties the DVD drive. This works while the machine runs, so the next boot starts from the disks. vm-herd calls it right after the installer starts its reboot. When VirtualBox holds a lock, the daemon retries up to 15 times, 1 s apart. A machine with an empty drive or no drive gets no command. The ISO stays known to VirtualBox until `destroy_vm`: a machine holds a read lock on its DVD images for as long as it exists.
 
 ### vm_ip
 

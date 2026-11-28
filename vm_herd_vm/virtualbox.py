@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 import shutil
 import time
+from xml.etree import ElementTree
 
 import yaml
 
@@ -167,18 +168,44 @@ class VirtualBox:
 
     async def destroy_vm(self, name: str) -> bool:
         registered = name in await self.names()
+        images: list[str] = []
         if registered:
+            images = await self.dvd_images(name)
             await self.stop_vm(name)
             await self.unregister(name)
         target = self.removable_dir(name)
-        if target.is_dir():
+        removed = target.is_dir()
+        if removed:
             log.debug("remove %s", target)
             started = time.monotonic()
             await asyncio.to_thread(shutil.rmtree, target)
             log.debug("removed %s in %.2f s", target, time.monotonic() - started)
-            return True
-        log.debug("no directory %s", target)
-        return registered
+        else:
+            log.debug("no directory %s", target)
+        for uuid in images:
+            try:
+                await self.vboxmanage("closemedium", "dvd", uuid)
+            except CommandError as error:
+                if "VBOX_E_OBJECT_IN_USE" not in str(error) and "is locked for reading" not in str(error):
+                    raise
+                log.debug("%s is in use; not closed", uuid)
+        return registered or removed
+
+    async def dvd_images(self, name: str) -> list[str]:
+        text = await self.run(["VBoxManage", "showvminfo", name, "--machinereadable"], log_stdout=False)
+        match = re.search(r'^CfgFile="(.*)"$', text, re.MULTILINE)
+        if match is None:
+            raise RuntimeError(f"VirtualBox reports no config file for the machine {name!r}")
+        # The machine keeps an ejected ISO in the media registry of its config file, and holds a read
+        # lock on it until it is unregistered. So the ISO can only be closed after unregistervm, which
+        # deletes this file: read it first.
+        tree = await asyncio.to_thread(ElementTree.parse, match[1])
+        images = [
+            image.attrib["uuid"]
+            for image in tree.getroot().findall("./{*}Machine/{*}MediaRegistry/{*}DVDImages/{*}Image")
+        ]
+        log.debug("%s: DVD images %s", name, images)
+        return images
 
     async def unregister(self, name: str) -> None:
         await self.retry_locked(name, "unregistervm", name, "--delete")
@@ -209,7 +236,6 @@ class VirtualBox:
         if match is None or match[1] == "emptydrive":
             log.debug("%s has an empty DVD drive; no eject", name)
             return
-        medium = match[1]
         await self.retry_locked(
             name,
             "storageattach", name,
@@ -220,12 +246,6 @@ class VirtualBox:
             "--medium", "emptydrive",
             "--forceunmount",
         )  # fmt: skip
-        try:
-            await self.vboxmanage("closemedium", "dvd", medium)
-        except CommandError as error:
-            if "VBOX_E_OBJECT_IN_USE" not in str(error):
-                raise
-            log.debug("%s is in use; not closed", medium)
 
     def removable_dir(self, name: str) -> Path:
         target = (self.directory / name).resolve()
