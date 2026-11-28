@@ -49,13 +49,18 @@ The provider SHALL add a controller with `VBoxManage storagectl <name> --name SA
 - **AND** it runs `createmedium` with `--size 16384` and `storageattach` for `disk1.vdi`, `disk2.vdi` and `disk3.vdi`
 
 ### Requirement: Template disk copy
-When `<vm.templates>/<template>/disk<index>.vdi` exists, the provider SHALL, after `createmedium` and before `storageattach`, run `closemedium disk <vdi>`, copy the template file over `<vdi>`, and run `internalcommands sethduuid <vdi>`. The fresh UUID keeps two machines from one template apart.
+When `<vm.templates>/<template>/disk<index>.vdi` exists, the provider SHALL, after `createmedium` and before `storageattach`, run `closemedium disk <vdi>`, copy the template file over `<vdi>`, and run `internalcommands sethduuid <vdi>`. The fresh UUID keeps two machines from one template apart. With `template` `null`, the provider SHALL read no file in `vm.templates`, and every disk SHALL stay blank.
 
 #### Scenario: Template with one disk
 - **GIVEN** `Ubuntu-CLI` holds `disk1.vdi` only
 - **WHEN** the provider creates `build` from `Ubuntu-CLI` with `disks` 2
 - **THEN** `disk1.vdi` of `build` is a copy of the template file with a new UUID
 - **AND** `disk2.vdi` of `build` is a blank disk
+
+#### Scenario: No template
+- **WHEN** the provider creates `build` with `template` `null` and `disks` 3
+- **THEN** it runs `createmedium` and `storageattach` for `disk1.vdi`, `disk2.vdi` and `disk3.vdi`
+- **AND** it runs no `closemedium disk` and no `sethduuid` command
 
 ### Requirement: Template disks
 To make the template `<name>` from the machine `<vm>`, the provider SHALL create `<vm.templates>/<name>`. It SHALL copy `<vm.directory>/<vm>/disk<index>.vdi` to `<vm.templates>/<name>/disk<index>.vdi` for index 1, 2 and so on, and stop at the first index with no file. It SHALL run no `VBoxManage` command. It SHALL refuse with an error that names the directory when `<vm.templates>/<name>` exists.
@@ -155,3 +160,61 @@ A `VBoxManage` call that exits with a non-zero code SHALL fail with a message th
 - **GIVEN** `VBoxManage startvm build --type headless` exits with code 1 and prints `VBoxManage: error: The machine 'build' is already locked` to stderr
 - **WHEN** the provider starts `build`
 - **THEN** it fails with a message that contains `startvm build` and `already locked`
+
+### Requirement: ISO attach
+When `iso` is set, the provider SHALL run `VBoxManage storageattach <name> --storagectl SATA --port <disks + 1> --device 0 --type dvddrive --medium <iso>` after the last disk attach. When `iso` is `null`, it SHALL run no `dvddrive` attach. The controller port count SHALL stay `disks + 1`.
+
+#### Scenario: Three disks and an ISO
+- **GIVEN** the template `Blank` has no disk file
+- **WHEN** the provider creates `build` from `Blank` with `disks` 3 and `iso` `/home/themylogin/iso/TrueNAS-25.10.iso`
+- **THEN** it runs `storagectl` with `--portcount 4`
+- **AND** its last command is `VBoxManage storageattach build --storagectl SATA --port 4 --device 0 --type dvddrive --medium /home/themylogin/iso/TrueNAS-25.10.iso`
+
+#### Scenario: No ISO
+- **WHEN** the provider creates `build` with `iso` `null`
+- **THEN** its last command is the `storageattach` of the last disk
+
+### Requirement: DVD drive lookup
+The provider SHALL read the DVD drive from `VBoxManage showvminfo <name> --machinereadable`. The drive SHALL be the SATA port `<port>` with a `SATA-IsEjected-<port>-0` key. Its medium SHALL be the value of `SATA-<port>-0`. The value `emptydrive` SHALL mean an empty drive.
+
+#### Scenario: Drive with an ISO
+- **GIVEN** `showvminfo build --machinereadable` prints `"SATA-4-0"="/home/themylogin/iso/TrueNAS-25.10.iso"` and `"SATA-IsEjected-4-0"="off"`
+- **WHEN** the provider ejects the ISO of `build`
+- **THEN** it treats port 4 as the DVD drive with the medium `/home/themylogin/iso/TrueNAS-25.10.iso`
+
+#### Scenario: Disks only
+- **GIVEN** `showvminfo build --machinereadable` prints `"SATA-1-0"` and no `SATA-IsEjected-` key
+- **WHEN** the provider ejects the ISO of `build`
+- **THEN** it runs no `storageattach` and no `closemedium` command
+
+### Requirement: ISO eject
+For a DVD drive with a medium, the provider SHALL run `VBoxManage storageattach <name> --storagectl SATA --port <port> --device 0 --type dvddrive --medium emptydrive --forceunmount`. When the command fails with `is locked` or `VBOX_E_INVALID_OBJECT_STATE` in its output, the provider SHALL wait 1 second and retry, up to 15 attempts. For an empty drive, it SHALL run no command.
+
+#### Scenario: Running machine
+- **GIVEN** the DVD drive of `build` is port 4 with `/home/themylogin/iso/TrueNAS-25.10.iso`
+- **WHEN** the provider ejects the ISO of `build`
+- **THEN** it runs `VBoxManage storageattach build --storagectl SATA --port 4 --device 0 --type dvddrive --medium emptydrive --forceunmount`
+
+#### Scenario: Lock during reboot
+- **GIVEN** the first eject `storageattach` fails with `VBOX_E_INVALID_OBJECT_STATE` and the second succeeds
+- **WHEN** the provider ejects the ISO of `build`
+- **THEN** it runs the eject `storageattach` two times, 1 second apart
+- **AND** the call succeeds
+
+#### Scenario: Empty drive
+- **GIVEN** `showvminfo build --machinereadable` prints `"SATA-4-0"="emptydrive"` and `"SATA-IsEjected-4-0"="off"`
+- **WHEN** the provider ejects the ISO of `build`
+- **THEN** it runs no `storageattach` and no `closemedium` command
+
+### Requirement: ISO release
+After a successful eject, the provider SHALL run `VBoxManage closemedium dvd <medium>` with the medium it read before the eject. When that command fails with `VBOX_E_OBJECT_IN_USE` in its output, the call SHALL succeed, because another machine still holds the ISO. Every other failure SHALL fail the call.
+
+#### Scenario: Release
+- **GIVEN** the DVD drive of `build` held `/home/themylogin/iso/TrueNAS-25.10.iso`
+- **WHEN** the provider ejects the ISO of `build`
+- **THEN** right after the eject it runs `VBoxManage closemedium dvd /home/themylogin/iso/TrueNAS-25.10.iso`
+
+#### Scenario: ISO shared with another machine
+- **GIVEN** `closemedium dvd` fails with `VBOX_E_OBJECT_IN_USE`
+- **WHEN** the provider ejects the ISO of `build`
+- **THEN** the call succeeds

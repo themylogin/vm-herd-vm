@@ -90,7 +90,7 @@ curl -s http://127.0.0.1:8743/api -d '{
 {"jsonrpc": "2.0", "id": 1, "result": {"name": "build", "state": "poweroff", "mac": "08:00:27:5e:1a:9f"}}
 ```
 
-All params except `iso` are required. `memory` is in MB, `disk_size` in GB. The machine gets `disks` SATA disks in `<vm.directory>/<name>`. Disk `n` starts as a copy of `<vm.templates>/<template>/disk<n>.vdi` when that file exists, and as a blank disk of `disk_size` GB otherwise. The MAC is a free `08:00:27:xx:xx:xx` address: no machine and no lease holds it. The call returns when the disks are copied. It does not start the machine. A failed call leaves what it made; `destroy_vm` removes it.
+All params except `template` and `iso` are required. `memory` is in MB, `disk_size` in GB. The machine gets `disks` SATA disks in `<vm.directory>/<name>`. `template` is a name that `list_templates` returns, or `null`, the default. Disk `n` starts as a copy of `<vm.templates>/<template>/disk<n>.vdi` when that file exists, and as a blank disk of `disk_size` GB otherwise. With `template` `null`, every disk starts blank. The MAC is a free `08:00:27:xx:xx:xx` address: no machine and no lease holds it. The call returns when the disks are copied. It does not start the machine. A failed call leaves what it made; `destroy_vm` removes it.
 
 `iso` is an absolute path to an ISO file on the workstation, or `null`, the default. The ISO goes into a DVD drive on the SATA port after the last disk. The machine boots from the DVD while the drive holds a medium, and from the disks otherwise. A relative path or a path that is not a file fails the call with `-32602` before any machine work. Without `iso`, the machine has no DVD drive.
 

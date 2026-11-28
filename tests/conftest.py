@@ -52,7 +52,7 @@ class FakeVms:
     async def list_vms(self) -> list[VmJson]:
         return sorted(self.vms, key=lambda vm: vm["name"])
 
-    async def create_vm(self, name: str, template: str, settings: VmSettings, mac: str) -> None:
+    async def create_vm(self, name: str, template: str | None, settings: VmSettings, mac: str) -> None:
         self.calls.append(("create_vm", name, template, settings.model_dump(), mac))
         self.vms.append({"name": name, "state": "poweroff", "mac": mac})
         self.fail()

@@ -20,7 +20,7 @@ class NameParams(BaseModel):
 
 class CreateVmParams(VmSettings):
     name: str
-    template: str
+    template: str | None = None
 
 
 class CreateTemplateParams(BaseModel):
@@ -98,7 +98,9 @@ async def create_vm(context: Context, **params: object) -> Result:
     if iso is not None and not iso.is_file():
         return Error(-32602, f"No ISO file {iso}")
     try:
-        if request.template not in [template["name"] for template in await context.vms.list_templates()]:
+        if request.template is not None and request.template not in [
+            template["name"] for template in await context.vms.list_templates()
+        ]:
             return Error(-32602, f"No template named {request.template!r}")
         vms = await context.vms.list_vms()
         if any(vm["name"] == name for vm in vms):

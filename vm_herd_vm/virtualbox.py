@@ -58,7 +58,7 @@ class VirtualBox:
         vms = [await self.vm(name) for name in await self.names()]
         return sorted(vms, key=lambda vm: vm["name"])
 
-    async def create_vm(self, name: str, template: str, settings: VmSettings, mac: str) -> None:
+    async def create_vm(self, name: str, template: str | None, settings: VmSettings, mac: str) -> None:
         vm_dir = self.directory / name
         if vm_dir.exists():
             raise RuntimeError(f"Directory {vm_dir} exists")
@@ -96,8 +96,9 @@ class VirtualBox:
             await self.vboxmanage(
                 "createmedium", "disk", "--filename", str(vdi), "--size", str(settings.disk_size * 1024)
             )
-            source = self.templates / template / f"disk{index}.vdi"
-            if source.is_file():
+            if template is None:
+                log.debug("no template; %s stays blank", vdi)
+            elif (source := self.templates / template / f"disk{index}.vdi").is_file():
                 # createmedium registered the blank disk under its own UUID. Drop that registration
                 # before the copy, then stamp a fresh UUID so two machines from one template do not
                 # collide on the UUID stored inside the template disk.

@@ -394,6 +394,46 @@ def test_create_vm_when_the_leases_cannot_be_read() -> None:
     assert vms.calls == []
 
 
+def test_create_vm_without_a_template_makes_blank_disks() -> None:
+    vms = FakeVms()
+    params = {key: value for key, value in CREATE.items() if key != "template"}
+
+    response = call(client(vms, FakeIps()), "create_vm", params)
+
+    assert response["result"]["name"] == "build"
+    assert vms.calls == [
+        (
+            "create_vm",
+            "build",
+            None,
+            {
+                "os_type": "Debian_64",
+                "cpus": 4,
+                "memory": 6144,
+                "disks": 6,
+                "disk_size": 16,
+                "bridge_adapter": "enp3s0",
+                "efi": True,
+                "iso": None,
+                "name": "build",
+                "template": None,
+            },
+            response["result"]["mac"],
+        )
+    ]
+
+
+def test_create_vm_with_a_wrong_template_type() -> None:
+    vms = vms_with_build()
+
+    response = call(client(vms, FakeIps()), "create_vm", {**CREATE, "name": "web", "template": 5})
+
+    code, message = error(response)
+    assert code == -32602
+    assert "template" in message
+    assert vms.calls == []
+
+
 def test_create_vm_passes_the_iso_to_the_provider(tmp_path: Path) -> None:
     iso = tmp_path / "TrueNAS-25.10.iso"
     iso.write_bytes(b"iso")

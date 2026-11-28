@@ -213,6 +213,23 @@ async def test_create_vm_copies_the_template_disk_with_a_new_uuid(
 
 
 @pytest.mark.anyio
+async def test_create_vm_without_a_template_makes_blank_disks(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG, logger="vm_herd_vm.virtualbox")
+    virtualbox, run = box(tmp_path, {})
+    run.answers["VBoxManage createvm"] = mkdir(virtualbox.directory / "build")
+
+    await virtualbox.create_vm("build", None, SETTINGS, "08:00:27:a1:b2:c3")
+
+    disks = [command for index in (1, 2, 3) for command in blank_disk(virtualbox.directory, index)]
+    assert run.commands == expected_create(virtualbox.directory, "080027a1b2c3", "efi64", disks)
+    assert caplog.messages == [
+        f"no template; {virtualbox.directory}/build/disk1.vdi stays blank",
+        f"no template; {virtualbox.directory}/build/disk2.vdi stays blank",
+        f"no template; {virtualbox.directory}/build/disk3.vdi stays blank",
+    ]
+
+
+@pytest.mark.anyio
 async def test_create_vm_attaches_the_iso_after_the_disks(tmp_path: Path) -> None:
     virtualbox, run = box(tmp_path, {})
     run.answers["VBoxManage createvm"] = mkdir(virtualbox.directory / "build")
