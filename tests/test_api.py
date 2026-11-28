@@ -1,4 +1,5 @@
 import logging
+from pathlib import Path
 import random
 import re
 from typing import Any
@@ -291,6 +292,7 @@ def test_create_vm_creates_and_returns_the_machine() -> None:
                 "disk_size": 16,
                 "bridge_adapter": "enp3s0",
                 "efi": True,
+                "iso": None,
                 "name": "web",
                 "template": "Ubuntu-CLI",
             },
@@ -390,6 +392,95 @@ def test_create_vm_when_the_leases_cannot_be_read() -> None:
     assert code == -32000
     assert "Connection refused" in message
     assert vms.calls == []
+
+
+def test_create_vm_passes_the_iso_to_the_provider(tmp_path: Path) -> None:
+    iso = tmp_path / "TrueNAS-25.10.iso"
+    iso.write_bytes(b"iso")
+    vms = vms_with_build()
+
+    response = call(client(vms, FakeIps()), "create_vm", {**CREATE, "name": "web", "iso": str(iso)})
+
+    assert vms.calls == [
+        (
+            "create_vm",
+            "web",
+            "Ubuntu-CLI",
+            {
+                "os_type": "Debian_64",
+                "cpus": 4,
+                "memory": 6144,
+                "disks": 6,
+                "disk_size": 16,
+                "bridge_adapter": "enp3s0",
+                "efi": True,
+                "iso": iso,
+                "name": "web",
+                "template": "Ubuntu-CLI",
+            },
+            response["result"]["mac"],
+        )
+    ]
+
+
+def test_create_vm_with_a_relative_iso() -> None:
+    vms = vms_with_build()
+
+    response = call(client(vms, FakeIps()), "create_vm", {**CREATE, "name": "web", "iso": "TrueNAS-25.10.iso"})
+
+    assert error(response) == (-32602, "ISO path TrueNAS-25.10.iso is not absolute")
+    assert vms.calls == []
+
+
+def test_create_vm_with_a_missing_iso(tmp_path: Path) -> None:
+    vms = vms_with_build()
+
+    response = call(client(vms, FakeIps()), "create_vm", {**CREATE, "name": "web", "iso": f"{tmp_path}/nope.iso"})
+
+    assert error(response) == (-32602, f"No ISO file {tmp_path}/nope.iso")
+    assert vms.calls == []
+
+
+def test_create_vm_with_a_wrong_iso_type() -> None:
+    vms = vms_with_build()
+
+    response = call(client(vms, FakeIps()), "create_vm", {**CREATE, "name": "web", "iso": 5})
+
+    code, message = error(response)
+    assert code == -32602
+    assert "iso" in message
+    assert vms.calls == []
+
+
+def test_eject_iso_calls_the_provider() -> None:
+    vms = vms_with_build()
+
+    response = call(client(vms, FakeIps()), "eject_iso", {"name": "build"})
+
+    assert response["result"] is None
+    assert vms.calls == [("eject_iso", "build")]
+
+
+def test_eject_iso_of_an_unknown_machine() -> None:
+    vms = vms_with_build()
+
+    response = call(client(vms, FakeIps()), "eject_iso", {"name": "nope"})
+
+    code, message = error(response)
+    assert code == -32602
+    assert "nope" in message
+    assert vms.calls == []
+
+
+def test_eject_iso_failure_becomes_a_server_error() -> None:
+    vms = vms_with_build()
+    vms.error = CommandError(["VBoxManage"], 1, "", "VBoxManage: error: Could not mount the media")
+
+    response = call(client(vms, FakeIps()), "eject_iso", {"name": "build"})
+
+    code, message = error(response)
+    assert code == -32000
+    assert "Could not mount the media" in message
 
 
 @pytest.mark.parametrize("state", ["poweroff", "aborted"])

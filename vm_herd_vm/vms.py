@@ -1,3 +1,4 @@
+from pathlib import Path
 from typing import Protocol, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -24,6 +25,7 @@ class VmSettings(BaseModel):
     disk_size: int = Field(ge=1)
     bridge_adapter: str
     efi: bool
+    iso: Path | None = None
 
 
 class VmProvider(Protocol):
@@ -40,3 +42,5 @@ class VmProvider(Protocol):
     async def stop_vm(self, name: str) -> None: ...
 
     async def destroy_vm(self, name: str) -> bool: ...
+
+    async def eject_iso(self, name: str) -> None: ...

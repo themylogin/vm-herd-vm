@@ -213,6 +213,23 @@ async def test_create_vm_copies_the_template_disk_with_a_new_uuid(
 
 
 @pytest.mark.anyio
+async def test_create_vm_attaches_the_iso_after_the_disks(tmp_path: Path) -> None:
+    virtualbox, run = box(tmp_path, {})
+    run.answers["VBoxManage createvm"] = mkdir(virtualbox.directory / "build")
+    (virtualbox.templates / "Blank").mkdir()
+    settings = SETTINGS.model_copy(update={"iso": Path("/home/themylogin/iso/TrueNAS-25.10.iso")})
+
+    await virtualbox.create_vm("build", "Blank", settings, "08:00:27:a1:b2:c3")
+
+    disks = [command for index in (1, 2, 3) for command in blank_disk(virtualbox.directory, index)]
+    dvd = (
+        "VBoxManage storageattach build --storagectl SATA --port 4 --device 0 --type dvddrive"
+        " --medium /home/themylogin/iso/TrueNAS-25.10.iso"
+    ).split()
+    assert run.commands == expected_create(virtualbox.directory, "080027a1b2c3", "efi64", [*disks, dvd])
+
+
+@pytest.mark.anyio
 async def test_create_vm_refuses_an_existing_directory(tmp_path: Path) -> None:
     virtualbox, run = box(tmp_path, {})
     (virtualbox.directory / "build").mkdir()
@@ -459,3 +476,104 @@ async def test_destroy_vm_refuses_a_symlink_out_of_the_directory(tmp_path: Path)
         await virtualbox.destroy_vm("build")
 
     assert (home / "keep").exists()
+
+
+DVD_WITH_ISO = (
+    'VMState="running"\n"SATA-1-0"="/vms/build/disk1.vdi"\n'
+    '"SATA-4-0"="/home/themylogin/iso/TrueNAS-25.10.iso"\n"SATA-IsEjected-4-0"="off"\n'
+)
+EJECT = (
+    "VBoxManage storageattach build --storagectl SATA --port 4 --device 0 --type dvddrive"
+    " --medium emptydrive --forceunmount"
+)
+
+
+@pytest.mark.anyio
+async def test_eject_iso_empties_the_drive_and_closes_the_iso(tmp_path: Path) -> None:
+    virtualbox, run = box(tmp_path, {"VBoxManage showvminfo": DVD_WITH_ISO})
+
+    await virtualbox.eject_iso("build")
+
+    assert run.commands == [
+        "VBoxManage showvminfo build --machinereadable".split(),
+        EJECT.split(),
+        "VBoxManage closemedium dvd /home/themylogin/iso/TrueNAS-25.10.iso".split(),
+    ]
+    assert run.unlogged_stdout == [run.commands[0]]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("info", "message"),
+    [
+        (
+            'VMState="running"\n"SATA-4-0"="emptydrive"\n"SATA-IsEjected-4-0"="off"\n',
+            "build has an empty DVD drive; no eject",
+        ),
+        ('VMState="running"\n"SATA-1-0"="/vms/build/disk1.vdi"\n', "build has no DVD drive; no eject"),
+    ],
+)
+async def test_eject_iso_without_an_iso_runs_no_command(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, info: str, message: str
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="vm_herd_vm.virtualbox")
+    virtualbox, run = box(tmp_path, {"VBoxManage showvminfo": info})
+
+    await virtualbox.eject_iso("build")
+
+    assert run.commands == ["VBoxManage showvminfo build --machinereadable".split()]
+    assert caplog.messages == [message]
+
+
+@pytest.mark.anyio
+async def test_eject_iso_waits_out_the_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="vm_herd_vm.virtualbox")
+    sleeps: list[float] = []
+
+    async def sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    attempts: list[list[str]] = []
+
+    def eject(command: list[str]) -> str:
+        attempts.append(command)
+        if len(attempts) == 1:
+            raise locked()
+        return ""
+
+    virtualbox, run = box(tmp_path, {"VBoxManage showvminfo": DVD_WITH_ISO, "VBoxManage storageattach": eject})
+
+    await virtualbox.eject_iso("build")
+
+    assert run.commands[1:] == [
+        EJECT.split(),
+        EJECT.split(),
+        "VBoxManage closemedium dvd /home/themylogin/iso/TrueNAS-25.10.iso".split(),
+    ]
+    assert sleeps == [1]
+    assert caplog.messages == ["build is locked; attempt 2 of 15 in 1 s"]
+
+
+@pytest.mark.anyio
+async def test_eject_iso_leaves_an_iso_that_another_machine_holds(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="vm_herd_vm.virtualbox")
+    in_use = CommandError(["VBoxManage"], 1, "", "VBoxManage: error: VBOX_E_OBJECT_IN_USE (0x80bb000c)")
+    virtualbox, _ = box(tmp_path, {"VBoxManage showvminfo": DVD_WITH_ISO, "VBoxManage closemedium": in_use})
+
+    await virtualbox.eject_iso("build")
+
+    assert caplog.messages == ["/home/themylogin/iso/TrueNAS-25.10.iso is in use; not closed"]
+
+
+@pytest.mark.anyio
+async def test_eject_iso_fails_when_the_close_fails(tmp_path: Path) -> None:
+    failure = CommandError(["VBoxManage"], 1, "", "VBoxManage: error: VBOX_E_FILE_ERROR")
+    virtualbox, _ = box(tmp_path, {"VBoxManage showvminfo": DVD_WITH_ISO, "VBoxManage closemedium": failure})
+
+    with pytest.raises(CommandError, match="VBOX_E_FILE_ERROR"):
+        await virtualbox.eject_iso("build")

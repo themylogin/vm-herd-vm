@@ -117,6 +117,15 @@ class VirtualBox:
                 "--type", "hdd",
                 "--medium", str(vdi),
             )  # fmt: skip
+        if settings.iso is not None:
+            await self.vboxmanage(
+                "storageattach", name,
+                "--storagectl", "SATA",
+                "--port", str(settings.disks + 1),
+                "--device", "0",
+                "--type", "dvddrive",
+                "--medium", str(settings.iso),
+            )  # fmt: skip
 
     async def create_template(self, vm: str, name: str, template: object) -> None:
         target = self.templates / name
@@ -171,18 +180,51 @@ class VirtualBox:
         return registered
 
     async def unregister(self, name: str) -> None:
-        # poweroff returns before VirtualBox releases the machine lock, so an unregister right
-        # after it fails with VBOX_E_INVALID_OBJECT_STATE. Wait the lock out: 15 attempts, 1 s apart.
+        await self.retry_locked(name, "unregistervm", name, "--delete")
+
+    async def retry_locked(self, name: str, *args: str) -> None:
+        # VirtualBox holds the machine lock for a short time after a power off or a guest reboot,
+        # and a command in that window fails with VBOX_E_INVALID_OBJECT_STATE. Wait the lock out:
+        # 15 attempts, 1 s apart.
         for attempt in range(14):
             try:
-                await self.vboxmanage("unregistervm", name, "--delete")
+                await self.vboxmanage(*args)
                 return
             except CommandError as error:
                 if "is locked" not in str(error) and "VBOX_E_INVALID_OBJECT_STATE" not in str(error):
                     raise
             log.debug("%s is locked; attempt %d of 15 in 1 s", name, attempt + 2)
             await asyncio.sleep(1)
-        await self.vboxmanage("unregistervm", name, "--delete")
+        await self.vboxmanage(*args)
+
+    async def eject_iso(self, name: str) -> None:
+        text = await self.run(["VBoxManage", "showvminfo", name, "--machinereadable"], log_stdout=False)
+        drive = re.search(r'^"SATA-IsEjected-(\d+)-0"=', text, re.MULTILINE)
+        if drive is None:
+            log.debug("%s has no DVD drive; no eject", name)
+            return
+        port = drive[1]
+        match = re.search(rf'^"SATA-{port}-0"="(.*)"$', text, re.MULTILINE)
+        if match is None or match[1] == "emptydrive":
+            log.debug("%s has an empty DVD drive; no eject", name)
+            return
+        medium = match[1]
+        await self.retry_locked(
+            name,
+            "storageattach", name,
+            "--storagectl", "SATA",
+            "--port", port,
+            "--device", "0",
+            "--type", "dvddrive",
+            "--medium", "emptydrive",
+            "--forceunmount",
+        )  # fmt: skip
+        try:
+            await self.vboxmanage("closemedium", "dvd", medium)
+        except CommandError as error:
+            if "VBOX_E_OBJECT_IN_USE" not in str(error):
+                raise
+            log.debug("%s is in use; not closed", medium)
 
     def removable_dir(self, name: str) -> Path:
         target = (self.directory / name).resolve()

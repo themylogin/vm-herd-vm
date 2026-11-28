@@ -27,6 +27,7 @@ def create_app(context: api.Context) -> Starlette:
                 "start_vm": api.start_vm,
                 "stop_vm": api.stop_vm,
                 "destroy_vm": api.destroy_vm,
+                "eject_iso": api.eject_iso,
                 "vm_ip": api.vm_ip,
             },
             context=context,

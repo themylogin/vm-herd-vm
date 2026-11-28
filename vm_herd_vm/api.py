@@ -92,6 +92,11 @@ async def create_vm(context: Context, **params: object) -> Result:
     name = request.name
     if invalid_name(name):
         return Error(-32602, f"Invalid VM name {name!r}")
+    iso = request.iso
+    if iso is not None and not iso.is_absolute():
+        return Error(-32602, f"ISO path {iso} is not absolute")
+    if iso is not None and not iso.is_file():
+        return Error(-32602, f"No ISO file {iso}")
     try:
         if request.template not in [template["name"] for template in await context.vms.list_templates()]:
             return Error(-32602, f"No template named {request.template!r}")
@@ -154,6 +159,13 @@ async def destroy_vm(context: Context, **params: object) -> Result:
     if not destroyed:
         return Error(-32602, f"No VM named {name!r}")
     return Success(None)
+
+
+async def eject_iso(context: Context, **params: object) -> Result:
+    async def eject(vm: VmJson) -> None:
+        await context.vms.eject_iso(vm["name"])
+
+    return await vm_action(context, params, eject)
 
 
 async def vm_ip(context: Context, **params: object) -> Result:

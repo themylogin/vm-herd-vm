@@ -78,6 +78,10 @@ class FakeVms:
         self.directories.discard(name)
         return found
 
+    async def eject_iso(self, name: str) -> None:
+        self.calls.append(("eject_iso", name))
+        self.fail()
+
 
 class FakeIps:
     def __init__(self) -> None:

@@ -80,7 +80,8 @@ curl -s http://127.0.0.1:8743/api -d '{
     "disks": 6,
     "disk_size": 16,
     "bridge_adapter": "enp3s0",
-    "efi": true
+    "efi": true,
+    "iso": "/home/themylogin/iso/TrueNAS-25.10.iso"
   }
 }'
 ```
@@ -89,7 +90,9 @@ curl -s http://127.0.0.1:8743/api -d '{
 {"jsonrpc": "2.0", "id": 1, "result": {"name": "build", "state": "poweroff", "mac": "08:00:27:5e:1a:9f"}}
 ```
 
-All params are required. `memory` is in MB, `disk_size` in GB. The machine gets `disks` SATA disks in `<vm.directory>/<name>`. Disk `n` starts as a copy of `<vm.templates>/<template>/disk<n>.vdi` when that file exists, and as a blank disk of `disk_size` GB otherwise. The MAC is a free `08:00:27:xx:xx:xx` address: no machine and no lease holds it. The call returns when the disks are copied. It does not start the machine. A failed call leaves what it made; `destroy_vm` removes it.
+All params except `iso` are required. `memory` is in MB, `disk_size` in GB. The machine gets `disks` SATA disks in `<vm.directory>/<name>`. Disk `n` starts as a copy of `<vm.templates>/<template>/disk<n>.vdi` when that file exists, and as a blank disk of `disk_size` GB otherwise. The MAC is a free `08:00:27:xx:xx:xx` address: no machine and no lease holds it. The call returns when the disks are copied. It does not start the machine. A failed call leaves what it made; `destroy_vm` removes it.
+
+`iso` is an absolute path to an ISO file on the workstation, or `null`, the default. The ISO goes into a DVD drive on the SATA port after the last disk. The machine boots from the DVD while the drive holds a medium, and from the disks otherwise. A relative path or a path that is not a file fails the call with `-32602` before any machine work. Without `iso`, the machine has no DVD drive.
 
 ### create_template
 
@@ -122,6 +125,18 @@ curl -s http://127.0.0.1:8743/api -d '{"jsonrpc": "2.0", "id": 1, "method": "sta
 - `stop_vm` powers a machine off, and does nothing for `poweroff`, `aborted` and `saved`.
 - `destroy_vm` powers the machine off, unregisters it with its disks, and removes `<vm.directory>/<name>`. It also removes a leftover directory of a machine that VirtualBox no longer knows. It never removes `vm.templates` or a path outside `vm.directory`.
 
+### eject_iso
+
+```sh
+curl -s http://127.0.0.1:8743/api -d '{"jsonrpc": "2.0", "id": 1, "method": "eject_iso", "params": {"name": "build"}}'
+```
+
+```json
+{"jsonrpc": "2.0", "id": 1, "result": null}
+```
+
+The daemon empties the DVD drive and closes the ISO in VirtualBox. This works while the machine runs, so the next boot starts from the disks. vm-herd calls it right after the installer starts its reboot. When VirtualBox holds a lock, the daemon retries up to 15 times, 1 s apart. An ISO that another machine still holds stays open. A machine with an empty drive or no drive gets no command.
+
 ### vm_ip
 
 ```sh
@@ -141,7 +156,7 @@ The daemon runs `ssh <ip.host> cat <ip.path>` and returns the IP of the last lea
 | `-32700` | The body is not JSON. |
 | `-32600` | The body is not a JSON-RPC 2.0 request. |
 | `-32601` | The method is unknown. |
-| `-32602` | A param is wrong, the name is unknown or taken, the template is unknown, or the machine is not powered off. The message names it. |
+| `-32602` | A param is wrong, the name is unknown or taken, the template is unknown, the ISO file is missing, or the machine is not powered off. The message names it. |
 | `-32000` | The call failed. The message holds the output of the failed `VBoxManage` or `ssh` command. |
 
 ## Check
